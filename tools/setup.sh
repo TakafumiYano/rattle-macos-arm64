@@ -25,6 +25,9 @@ trap '/bin/rm -rf "$temp"' EXIT
     cd "$temp"
     /usr/bin/patch -s -p1 < "$root/patches/antt-mac-build-id.patch"
     cd antt
+    # Some macOS nightlies cannot locate libLLVM when rust-objcopy strips
+    # build scripts. Stripping is optional and independent of optimization.
+    export CARGO_PROFILE_RELEASE_STRIP="${CARGO_PROFILE_RELEASE_STRIP:-none}"
     CARGO_TARGET_DIR="$temp/target" cargo build --locked --release -p antt -j "${RTMAC_JOBS:-2}"
 )
 /usr/bin/lipo -verify_arch arm64 "$temp/target/release/antt"
