@@ -1,0 +1,21 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Experimental LP64 macOS target. Capabilities reflect what this port implements.
+from RattleLanguage.Target use Target, bits64, little_endian
+from std.Bool use false
+from std.Path use refl
+
+abbrev pub apple_arm64 : Target
+apple_arm64 = record {
+  pointer_size = bits64;
+  pointer_align = 8;
+  int_max_align = 16;
+  are_powers = (3, 4, refl, refl);
+  endianness = little_endian;
+  max_atomic_size = 8;
+  has_fetch = λ _ _. false;
+  page_size = 16384;
+  has_system_calls = false;
+  has_mapping = false;
+  has_threads = false;
+  has_thread_locals = false;
+}

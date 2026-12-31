@@ -1,0 +1,168 @@
+-- Portions adapted from RattleMini.Control and RattleMini.Statements.Calls.
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified for the experimental Darwin/arm64 backend. Keep structured control
+-- flow and symbolic references. No target code, addresses or offsets from the
+-- Linux assembler participate in the emitted program.
+
+from Prim.Native.Nat use suc, zero, ℕ
+pub from Rattle.assembler.specs.Instructions use Bits8, Bits16, Bits32, Bits64
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Denotation use context_of
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Options use all, bind, is_some, only_if, traverse, ◌>>=◌
+from RattleLanguage.Syntax use
+    Arms, Body, FunctionRef, Operand, Statement, Ty, abort, arm, block, call, exit, label,
+    loop, otherwise, return, skip, switch, unreachable, with_storage, with_witness, ◌⨾◌
+from RattleLanguage.Types use Concrete, GenericArgs, from_args, to_args
+from RattleMini.Chunks use Chunk
+from RattleMini.Control use bits_of, is_one_of, plan_for, storage_at
+from RattleMini.Data use static_datum
+from RattleMini.Frames use Home, Plan, result_depth
+from RattleMini.Item use Places
+from RattleMini.Numbers use Number
+from RattleMini.Objects use alignment, object, size
+use RattleMini.Operands
+from RattleMini.Simple use simple
+from RattleMini.Source use Source
+from RattleMini.Statements.Calls use Passed, as_word, is_word, lay
+from RattleMini.Words use Command, Word, below, load, store
+from native.Bool use leb, ltb
+from native.List use length
+from std.Bool use Bool, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- 'places' is only a membership test. All symbol references remain symbolic.
+-- The host must visit every reachable item, or fail the build.
+abbrev symbols : Places
+symbols = λ _. some 0
+
+pub data Shape : Type 0 where
+  shape : (bytes : ℕ) (direct : Bool) → Shape
+
+pub data Parameter : Type 0 where
+  param : (depth : ℕ) → Shape → Parameter
+
+pub data Code : Type 0 where
+  end_body : Code
+  series : Code → Code → Code
+  perform : Command → Code
+  invoke : (id : ℕ) → GenericArgs → List Passed → List Shape → (dest : ℕ) → Shape → Code
+  decide : Word → Code → Code → Code
+  scope repeat_body : Code → Code
+  escape : (depth : ℕ) → Code
+  finish : Passed → Code
+  finish_memory trap : Code
+  unsupported : (reason : ℕ) → Code
+
+pub data Part : Type 0 where
+  procedure : (bytes : ℕ) → List Parameter → Shape → Code → Part
+  blob : (align : ℕ) (writable : Bool) → List Chunk → Part
+
+abbrev home_shape : Home → Shape
+home_shape h = shape h.size (is_word h.type)
+
+abbrev checked : ℕ → Option Code → Code
+checked n none = unsupported n
+checked _ (some code) = code
+
+mod _ (context : Context) (plan : Plan) (result : Concrete) where
+  abbrev parameters : (count : ℕ) → Option (List Parameter)
+  parameters zero = some []
+  parameters (suc i) = do
+    h ← plan.home i
+    previous ← parameters i
+    some (param h.depth (home_shape h) ∷ previous)
+
+  abbrev shape_of : Operand → Option Shape
+  shape_of a = do
+    own ← Operands.type_of context plan symbols a
+    bytes ← size context.declarations own
+    some (shape bytes (is_word own))
+
+  abbrev invoke_direct : ℕ → FunctionRef → List Operand → ℕ → Option Code
+  invoke_direct to name arguments top = do
+    dest ← plan.home to
+    target ← Operands.known_callee context plan symbols name
+    args ← lay context plan symbols arguments top
+    shapes ← traverse shape_of arguments
+    some (series (perform args.command)
+      (invoke target.id (to_args target.generic_args) args.passed shapes dest.depth (home_shape dest)))
+
+  abbrev finish_value : Operand → Option Code
+  finish_value a = elim (is_word result) [
+    | true ↦ bind (as_word context plan a) λ word. some (finish word)
+    | _ ↦ do
+      writes ← Operands.write context plan symbols a (object (load Bits64 (below result_depth)) result)
+      some (series (perform writes) finish_memory)
+  ]
+
+  abbrev reserve : ℕ → Ty → ℕ → Option (Code × ℕ)
+  reserve pointer ty top = do
+    h ← plan.home pointer
+    own ← concrete context ty
+    bytes ← size context.declarations own
+    align ← alignment context.declarations own
+    let at = storage_at context top bytes align
+    only_if (leb at.0 plan.limit && ltb 0 align)
+      (perform (store Bits64 (below h.depth) at.1), at.0)
+
+  unfoldable mutual
+    stmt : Statement → (top : ℕ) → Code
+    stmt (call dest name args) top = checked 1 (invoke_direct dest name args top)
+    stmt (with_storage p ty body) top = elim (reserve p ty top) [
+      | some pair ↦ series pair.0 (body_of body pair.1)
+      | none ↦ unsupported 2
+    ]
+    stmt (with_witness _ _ _ _ _) _ = unsupported 3
+    stmt (Statement.cond a when_true when_false) top = elim (Operands.read context plan symbols a) [
+      | some test ↦ decide test.low (body_of when_true top) (body_of when_false top)
+      | none ↦ unsupported 4
+    ]
+    stmt (switch a arms) top = elim (bits_of symbols context plan result a) [
+      | some bits ↦ choices arms bits.0 bits.1 top
+      | none ↦ unsupported 5
+    ]
+    stmt (block body) top = scope (body_of body top)
+    stmt (loop body) top = repeat_body (body_of body top)
+    stmt (exit depth) _ = escape depth
+    stmt (return a) _ = checked 6 (finish_value a)
+    stmt (label _) _ = end_body
+    stmt (abort _) _ = trap
+    stmt unreachable _ = trap
+    stmt s _ = elim (simple context plan symbols s) [
+      | some op ↦ perform op
+      | none ↦ unsupported 7
+    ]
+
+    body_of : Body → (top : ℕ) → Code
+    body_of skip _ = end_body
+    body_of (first ⨾ rest) top = elim (late_method first) [
+      | none ↦ series (stmt first top) (body_of rest top)
+      | some _ ↦ unsupported 8
+    ]
+
+    choices : Arms → Bool → Number → (top : ℕ) → Code
+    choices (otherwise body) _ _ top = body_of body top
+    choices (arm keys body rest) long bits top =
+        decide (is_one_of long bits keys) (body_of body top) (choices rest long bits top)
+
+-- The list generated by parameters is reversed, so reverse it here once.
+pub lower : Source → ℕ → GenericArgs → Option Part
+lower source id args = do
+  f ← source.functions id
+  context ← context_of source.declarations f (from_args args)
+  _ ← only_if (all is_some context.environment) tt
+  result ← concrete context f.result
+  bytes ← size source.declarations result
+  plan ← plan_for context f
+  inputs ← parameters context plan result (length f.parameters)
+  some (procedure plan.limit (std.List.reverse inputs) (shape bytes (is_word result))
+    (body_of context plan result f.body plan.homes_end))
+
+abbrev pub data_for : Source → ℕ → Option Part
+data_for source id = do
+  s ← source.statics id
+  d ← static_datum source.declarations (λ i. is_some (source.statics i)) symbols s
+  some (blob d.align d.is_writable d.chunks)

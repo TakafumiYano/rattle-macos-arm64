@@ -1,0 +1,21 @@
+diff --git a/antt/crates/antt-elab/src/artifact.rs b/antt/crates/antt-elab/src/artifact.rs
+index 49c11bc7..ffc15f99 100644
+--- a/antt/crates/antt-elab/src/artifact.rs
++++ b/antt/crates/antt-elab/src/artifact.rs
+@@ -452,6 +452,16 @@ fn build_stamp() -> &'static (String, Option<String>) {
+ /// a note inside the file ([`build_id_of`]). Read from the file the process was started from:
+ /// `/proc/self/exe` opens that file even after a rebuild has put another at its path. `Err`: why
+ /// there is none to read, and what to do about it.
++#[cfg(target_os = "macos")]
++fn linker_build_id() -> Result<String, String> {
++    // Local port for the macOS reference run. Cache only under the fingerprint
++    // of this exact private, fixed executable. No contract or kernel changes.
++    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
++    let bytes = std::fs::read(&exe).map_err(|e| e.to_string())?;
++    Ok(sha256(&bytes).trim_start_matches("sha256:").to_owned())
++}
++
++#[cfg(not(target_os = "macos"))]
+ fn linker_build_id() -> Result<String, String> {
+     let mut exe = std::fs::File::open("/proc/self/exe").map_err(|e| {
+         format!("it cannot open its own executable to read the build id (/proc/self/exe: {e}). antt finds its executable through /proc, as on Linux: on a system without it there is no cache")

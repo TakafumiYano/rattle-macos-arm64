@@ -1,0 +1,26 @@
+#![targets("aarch64-macos")]
+
+fn mixed(a: u32, b: u32, n: u8, low: u16, use_left: bool) -> u64 {
+    let x = a as u64;
+    let y = b as u64;
+    let distance = (n as u32) % 32;
+    let factor = y + 1;
+    let product = x * y;
+    let piece = if use_left { x << distance } else { y >> distance };
+    piece ^ (product / factor) ^ (product % factor) ^ (low as u64)
+}
+
+fn quotient(x: i32, y: i32) -> i32 {
+    if y == 0 || (y == -1 && x < -2147483647) { 0 } else { x / y }
+}
+
+fn residue(x: i32, y: i32) -> i32 {
+    if y == 0 || (y == -1 && x < -2147483647) { 0 } else { x % y }
+}
+
+fn main() -> u8 {
+    if mixed(5, 2, 3, 7, true) != 45 { return 1; }
+    if quotient(-100, 7) != -14 { return 2; }
+    if residue(-100, 7) != -2 { return 3; }
+    118
+}

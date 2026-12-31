@@ -1,0 +1,9 @@
+#![targets("aarch64-macos")]
+
+fn float_case(x: f64, y: f64) -> bool {
+    x + y > x
+}
+
+fn main() -> u8 {
+    if float_case(1.0, 2.0) { 44 } else { 1 }
+}

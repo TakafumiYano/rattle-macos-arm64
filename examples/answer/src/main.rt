@@ -1,0 +1,21 @@
+#![targets("aarch64-macos")]
+
+#[total]
+fn sum_through(limit: u8) -> u8
+    requires { limit ≤ 16 }
+{
+    let mut n = 0;
+    let mut total = 0;
+    while n < limit {
+        n += 1;
+        total += n;
+    }
+    total
+}
+
+#[total]
+fn main() -> u8
+    ensures { result ≡ 42 }
+{
+    sum_through(8) + 6
+}
