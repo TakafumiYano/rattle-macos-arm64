@@ -1,0 +1,96 @@
+-- The same sparse bank implements scratch registers and stack cells.
+-- A successful update changes exactly one key, without a frame condition
+-- on the other keys. The declared depths suffice for both uses.
+from Build.Storage use Bank, get, put, left, right, node, empty, Cell, Value, stack_limit
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌%◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb
+from native.Nat use pow-suc
+from std.Bool use Bool, true, false, cond
+from std.Logic use ◌≢◌, inl, inr, ◌⊎◌
+from std.Option use Option, some, none
+from std.Path use refl, sym, ◌≡◌
+
+pub record Written {A : Type 0} (fuel : ℕ) (bank : Bank A) (i : ℕ) (value : A) : Type 0 where
+  pub result : Bank A
+  pub completed : put fuel bank i value ≡ some result
+  pub here : get result i ≡ some value
+  pub elsewhere : (j : ℕ) → j ≢ i → get result j ≡ get bank j
+
+mod _ {A : Type 0} where
+  same : (flag : Bool) (x : Option A) → x ≡ cond flag x x
+  same true _ = refl
+  same false _ = refl
+
+  child : (b : Bank A) (n : ℕ)
+      → get b (suc n) ≡ cond (eqb (n % 2) 0) (get (left b) (n / 2)) (get (right b) (n / 2))
+  child empty n = same (eqb (n % 2) 0) none
+  child (node _ _ _) _ = refl
+
+  new_root : (bank : Bank A) (x : A) (j : ℕ) → j ≢ 0
+      → get (node (left bank) (some x) (right bank)) j ≡ get bank j
+  new_root _ _ zero distinct = absurd (distinct refl)
+  new_root bank _ (suc n) _ = sym (child bank n)
+
+  mod _ (bank sub : Bank A) (k : ℕ) where
+    changed_left : k % 2 ≡ 0
+        → ((j : ℕ) → j ≢ k / 2 → get sub j ≡ get (left bank) j)
+        → (j : ℕ) → j ≢ suc k
+        → get (node sub (get bank 0) (right bank)) j ≡ get bank j
+    changed_left _ _ zero _ = refl
+    changed_left even untouched (suc n) distinct =
+        let cases : (n % 2 ≡ 0) ⊎ (n % 2 ≡ 1) = omega in
+        elim cases [
+          | inl same_side ↦ rw (child bank n, same_side) (untouched (n / 2) (λ h. distinct omega))
+          | inr other_side ↦ rw (child bank n, other_side)
+        ]
+
+    changed_right : k % 2 ≡ 1
+        → ((j : ℕ) → j ≢ k / 2 → get sub j ≡ get (right bank) j)
+        → (j : ℕ) → j ≢ suc k
+        → get (node (left bank) (get bank 0) sub) j ≡ get bank j
+    changed_right _ _ zero _ = refl
+    changed_right odd untouched (suc n) distinct =
+        let cases : (n % 2 ≡ 0) ⊎ (n % 2 ≡ 1) = omega in
+        elim cases [
+          | inl other_side ↦ rw (child bank n, other_side)
+          | inr same_side ↦ rw (child bank n, same_side) (untouched (n / 2) (λ h. distinct omega))
+        ]
+
+  pub write_key : (fuel : ℕ) (bank : Bank A) (i : ℕ) (x : A)
+      → i + 1 < 2 ^ fuel → Written fuel bank i x
+  write_key zero _ _ _ bound = absurd omega
+  write_key (suc _) bank zero x _ = record {
+    result = node (left bank) (some x) (right bank);
+    completed = refl;
+    here = refl;
+    elsewhere = new_root bank x;
+  }
+  write_key (suc fuel) bank (suc n) x bound =
+      let fits : n / 2 + 1 < 2 ^ fuel = omega only (bound, pow-suc 2 fuel) in
+      let cases : (n % 2 ≡ 0) ⊎ (n % 2 ≡ 1) = omega in
+      elim cases [
+        | inl even ↦
+          let go : eqb (n % 2) 0 ≡ true = rw even in
+          let l = write_key fuel (left bank) (n / 2) x fits in
+          record {
+            result = node l.result (get bank 0) (right bank);
+            completed = rw (go, l.completed);
+            here = rw go l.here;
+            elsewhere = changed_left bank l.result n even l.elsewhere;
+          }
+        | inr odd ↦
+          let go : eqb (n % 2) 0 ≡ false = rw odd in
+          let r = write_key fuel (right bank) (n / 2) x fits in
+          record {
+            result = node (left bank) (get bank 0) r.result;
+            completed = rw (go, r.completed);
+            here = rw go r.here;
+            elsewhere = changed_right bank r.result n odd r.elsewhere;
+          }
+      ]
+
+pub register : (s : Bank Value) (r : ℕ) (v : Value) → r < 16 → Written 5 s r v
+register s r v writable = write_key 5 s r v omega
+
+pub stack_cell : (s : Bank Cell) (d : ℕ) (v : Cell) → d ≤ stack_limit → Written 18 s (d / 8) v
+stack_cell s d v inside = write_key 18 s (d / 8) v omega

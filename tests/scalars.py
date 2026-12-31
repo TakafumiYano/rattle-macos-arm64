@@ -27,7 +27,7 @@ os.environ.update({k: env[k] for k in ("RTMAC_LOCK", "RTMAC_HOST", "PYTHONUTF8")
 with tempfile.TemporaryDirectory(prefix="rtmac-scalars-") as temp:
     td = Path(temp)
     project = td / "work"
-    subprocess.run([root / "rtmac", "build", "--unproved", "--freestanding",
+    subprocess.run([root / "rtmac", "build", "--verified", "--freestanding",
                     root / "tests/scalars.rt", "--work", project, "-o", td / "sample",
                     "--check-exit", "118"], check=True)
     work = project / "work"

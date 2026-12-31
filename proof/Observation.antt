@@ -1,0 +1,26 @@
+-- An explicit byte in a certificate has to be justified on both sides.
+-- Its value never comes from running the executable on the host.
+from Build.A64 use initial
+from Build.Execution use Executes, canonical
+from Build.Image use Image
+from Build.Machine use after_load, live, result, returned, steps
+from Build.Mir use Returns, entry, program
+from Build.Refinement use Compiled
+from Prim.Native.Nat use ℕ
+from RattleMini.Source use Source
+from std.List use List
+from std.Path use ap, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {src : Source} {ids : List ℕ} {file : Image} (c : Compiled src ids file) where
+  abbrev pub SameStatus : ℕ → Type 0
+  SameStatus n = Returns (program src c.statics) (entry src) n × Executes file n
+
+  pub same_status : (fuel n : ℕ)
+      → result file fuel ≡ returned n → SameStatus n
+  same_status fuel n found =
+      let actual = c.correct.target in
+      let selected : steps actual.segment fuel (live (initial actual.segment)) ≡ returned n =
+        sym (ap (after_load fuel) actual.loaded) ∙ found in
+      let same = actual.unique (canonical actual.segment) fuel n selected in
+      (c.correct.every_return (canonical actual.segment) fuel n selected,
+        subst⁻¹ (Executes file) same actual)

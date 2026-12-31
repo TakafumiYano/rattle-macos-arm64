@@ -1,0 +1,320 @@
+-- The private calling convention puts eight arguments in registers.
+-- The remaining words live at sp + 8*(i-8) before the call. After the
+-- callee pushes x29/x30 its corresponding address is fp + 16 + 8*(i-8).
+from Build.A64 use Cpu, field, rg, rd, rn, set
+from Build.Access use transfer
+from Build.Machine use decode_step, live
+from Build.Bank use write_key
+from Build.Image use Segment
+from Build.Storage use
+    Bank, Cell, Stack, Value, bits, stack, mapped, caller_frame, caller_link,
+    plain, token, put, lane, in_range, modulus, stack_limit, depth, plus, read, write,
+    bottom, region, changed_cell, read_cell, cell_at, set_cell
+from Prim.Native.Nat use ℕ, bit_and, bit_or, ◌%◌, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bits use digit_laws, eq_of_test_bit-eq, bit_and_run, bit_and-zero
+from native.Bool use eqb, leb, ltb
+from std.Bool use true, false
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some, none
+from std.Path use refl, ◌≡◌
+from RattleLanguage.Options use ◌>>=◌
+
+-- The payload of a scalar must be a word; pointer tokens pass through intact.
+abbrev pub Word : Value → Type 0
+Word (bits n) = n < modulus
+Word _ = Unit
+
+abbrev stored : Value → Option Cell → Cell
+stored (bits n) (some (plain old mask)) =
+    plain (old % 1 + n % modulus * 1 + old / modulus * modulus) (bit_or mask 255)
+stored (bits n) _ = plain (0 % 1 + n % modulus * 1 + 0 / modulus * modulus) 255
+stored v _ = token v
+
+full : (v : Value) (old : Option Cell) → changed_cell v 8 0 old ≡ some (stored v old)
+full (bits _) (some (plain _ _)) = refl
+full (bits _) (some (token _)) = refl
+full (bits _) none = refl
+full (stack _) _ = refl
+full (mapped _) _ = refl
+full caller_frame _ = refl
+full caller_link _ = refl
+
+mask_full : (mask n : ℕ) → bit_and (bit_or mask n) n ≡ n
+mask_full mask n = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+loaded : (v : Value) (old : Option Cell) → Word v → read_cell (stored v old) 8 0 ≡ some v
+loaded (bits n) (some (plain old mask)) bound =
+    let small : n < modulus = bound in
+    let back : (old % 1 + n % modulus * 1 + old / modulus * modulus) / 1 % modulus ≡ n = omega in
+    rw (mask_full mask 255, back)
+loaded (bits n) (some (token _)) bound =
+    let small : n < modulus = bound in
+    let back : (0 % 1 + n % modulus * 1 + 0 / modulus * modulus) / 1 % modulus ≡ n = omega in
+    rw back
+loaded (bits n) none bound =
+    let small : n < modulus = bound in
+    let back : (0 % 1 + n % modulus * 1 + 0 / modulus * modulus) / 1 % modulus ≡ n = omega in
+    rw back
+loaded (stack _) _ _ = refl
+loaded (mapped _) _ _ = refl
+loaded caller_frame _ _ = refl
+loaded caller_link _ _ = refl
+
+-- Distance at least eight suffices even for an unaligned observation.
+abbrev apart : ℕ → ℕ → Type 0
+apart i j = (i + 8 ≤ j) ⊎ (j + 8 ≤ i)
+
+record Installed (m : Stack) (d : ℕ) (v : Cell) : Type 0 where
+  after : Stack
+  done : set_cell m d v ≡ some after
+  same : depth after ≡ depth m
+  hit : cell_at after d ≡ some v
+  other : (j : ℕ) → apart d j → cell_at after j ≡ cell_at m j
+
+install : (m : Stack) (d : ℕ) (v : Cell)
+    → 0 < d → d ≤ depth m → d ≤ stack_limit → Installed m d v
+install bottom d v lo hi _ = absurd omega
+install (region top cells tail) d v lo hi fits =
+    let cases : (depth tail < d) ⊎ (d ≤ depth tail) = omega in
+    elim cases [
+      | inl here ↦
+        let place : ltb (depth tail) d ≡ true = grind in
+        let index = (d - depth tail - 1) / 8 in
+        let done = write_key 18 cells index v omega in
+        record {
+          after = region top done.result tail;
+          done = rw (place, done.completed);
+          same = refl;
+          hit = rw place done.here;
+          other = λ j dist.
+            let cases : (depth tail < j) ⊎ (j ≤ depth tail) = omega in
+            elim cases [
+              | inl above ↦
+                let same_region : ltb (depth tail) j ≡ true = grind in
+                rw same_region (done.elsewhere ((j - depth tail - 1) / 8) (λ h. elim dist [
+                  | inl longer ↦ omega
+                  | inr shorter ↦ omega
+                ]))
+              | inr below ↦
+                let earlier : ltb (depth tail) j ≡ false = grind in
+                rw earlier
+            ];
+        }
+      | inr earlier ↦
+        let place : ltb (depth tail) d ≡ false = grind in
+        let done = install tail d v lo earlier fits in
+        record {
+          after = region top cells done.after;
+          done = rw (place, done.done);
+          same = refl;
+          hit = rw (done.same, place) done.hit;
+          other = λ j dist. rw (done.same, done.other j dist);
+        }
+    ]
+
+pub record Slot (m : Stack) (d : ℕ) (v : Value) : Type 0 where
+  pub after : Stack
+  pub written : write m (stack d) 8 v ≡ some after
+  pub unchanged_sp : depth after ≡ depth m
+  pub in_caller : (img : Segment) → read img after (stack d) 8 ≡ some v
+  pub in_callee : (img : Segment) (saves : Bank Cell)
+      → read img (region (depth m + 16) saves after) (stack d) 8 ≡ some v
+  pub preserved : (j : ℕ) → (d + 8 ≤ j) ⊎ (j + 8 ≤ d) → cell_at after j ≡ cell_at m j
+
+pub spill : (m : Stack) (d : ℕ) (v : Value) → Word v → d % 8 ≡ 0
+    → 8 ≤ d → d ≤ depth m → d ≤ stack_limit → Slot m d v
+spill m d v word aligned lo hi fits =
+    let old = cell_at m d in
+    let done = install m d (stored v old) omega hi fits in
+    let valid : in_range m d 8 ≡ true = grind in
+    let valid_after : in_range done.after d 8 ≡ true = grind (done.same) in
+    let previous : ltb (depth done.after) d ≡ false = grind (done.same) in
+    let start : lane d ≡ 0 = omega in
+    record {
+      after = done.after;
+      written = rw (valid, start, full v old, done.done);
+      unchanged_sp = done.same;
+      in_caller = λ img. rw (valid_after, start, done.hit, loaded v old word);
+      in_callee = λ img saves.
+        let room : in_range (region (depth m + 16) saves done.after) d 8 ≡ true = grind in
+        rw (room, start, previous, done.hit, loaded v old word);
+      preserved = done.other;
+    }
+
+-- Frame sizes are rounded up to a multiple of sixteen. Locals occupy
+-- [fp-limit,fp), stack arguments [sp,sp+8*(arity-8)). These intervals
+-- never overlap. The number of whole pages and the remainder together
+-- describe the actual probe loop of Writer.procedure.
+abbrev pub frame_size : ℕ → ℕ → ℕ
+frame_size limit arity = ((limit + 8 * (arity - 8) + 15) / 16) * 16
+
+pub record Layout (limit arity size : ℕ) : Type 0 where
+  pub aligned : size % 16 ≡ 0
+  pub enough : limit + 8 * (arity - 8) ≤ size
+  pub padding : size < limit + 8 * (arity - 8) + 16
+  pub probes : size / 4096 * 4096 + size % 4096 ≡ size
+  pub tail_aligned : size % 4096 % 16 ≡ 0
+  pub immediate : size % 4096 < 4096
+
+pub layout : (limit arity : ℕ) → Layout limit arity (frame_size limit arity)
+layout limit arity = record {
+    aligned = omega; enough = omega; padding = omega; probes = omega;
+    tail_aligned = omega; immediate = omega;
+  }
+
+abbrev pub out_offset : ℕ → ℕ
+out_offset i = 8 * (i - 8)
+
+abbrev pub in_offset : ℕ → ℕ
+in_offset i = 16 + out_offset i
+
+abbrev pub slot_depth : Stack → ℕ → ℕ
+slot_depth m i = depth m - out_offset i
+
+address : (d off : ℕ) → d ≤ stack_limit → off ≤ d
+    → plus (stack d) off ≡ some (stack (d - off))
+address d off fits small =
+    let exact : (d + modulus - off % modulus) % modulus ≡ d - off = omega in
+    let valid : leb (d - off) stack_limit ≡ true = grind in
+    rw (exact, valid)
+
+pub record Argument (m : Stack) (fp limit i : ℕ) (v : Value) : Type 0 where
+  pub outgoing : plus (stack (depth m)) (out_offset i) ≡ some (stack (slot_depth m i))
+  pub incoming : plus (stack (depth m + 16)) (in_offset i) ≡ some (stack (slot_depth m i))
+  pub encodable : (out_offset i / 8 < 4096) × (in_offset i / 8 < 4096)
+  pub multiples : (out_offset i % 8 ≡ 0) × (in_offset i % 8 ≡ 0)
+  pub lane_aligned : slot_depth m i % 8 ≡ 0
+  pub outside_locals : fp + limit + 8 ≤ slot_depth m i
+  pub separated : (j : ℕ) → 8 ≤ j → j < i → slot_depth m i + 8 ≤ slot_depth m j
+  pub storage : Slot m (slot_depth m i) v
+
+pub argument : (m : Stack) (fp limit arity i : ℕ) (v : Value)
+    → depth m ≡ fp + frame_size limit arity → fp % 16 ≡ 0
+    → depth m + 16 ≤ stack_limit → 8 ≤ i → i < arity → arity ≤ 1024
+    → Word v → Argument m fp limit i v
+argument m fp limit arity i v size alignment fits lo hi arity_ok word =
+    let shape = layout limit arity in
+    let clear : fp + limit + 8 ≤ slot_depth m i = omega only (size, shape.enough, lo, hi) in
+    let aligned : slot_depth m i % 8 ≡ 0 = omega only (alignment, size, shape.aligned, clear) in
+    let off : out_offset i ≤ depth m = omega in
+    let same : depth m + 16 - in_offset i ≡ slot_depth m i = omega in
+    record {
+      outgoing = address (depth m) (out_offset i) omega off;
+      incoming = rw same at (address (depth m + 16) (in_offset i) fits omega);
+      encodable = (omega, omega);
+      multiples = (omega, omega);
+      lane_aligned = aligned;
+      outside_locals = clear;
+      separated = λ j valid earlier. omega;
+      storage = spill m (slot_depth m i) v word aligned omega omega omega;
+    }
+
+-- Literal encodings, including the register numbers used by Writer.
+abbrev pub send : ℕ → ℕ
+send i = 0xf90003e9 + 1024 * (i - 8)
+
+abbrev pub receive : ℕ → ℕ
+receive i = 0xf94003aa + 1024 * (2 + (i - 8))
+
+mod _ (img : Segment) (s : Cpu) where
+  scaled : (i : ℕ) (t : Cpu) → 0xf9000000 ≤ i → i < 0xf9800000
+      → transfer img (record s { pc = s.pc + 4 }) i true ≡ some t
+      → decode_step img s i ≡ some (live t)
+  scaled i t lo hi ok =
+      let nret : eqb i 0xd65f03c0 ≡ false = grind in
+      let mask : bit_and i 0x3f800000 ≡ 0x39000000 =
+        omega only (lo, hi, bit_and_run i 0x3f800000, bit_and-zero i) in
+      let diff : bit_and i 0xffe0001f ≡ 0xd4200000 → ⊥ = λ h.
+        omega only (lo, hi, h, bit_and_run i 0xffe0001f, bit_and_run i 0xffe00000, bit_and-zero i) in
+      let nbrk : eqb (bit_and i 0xffe0001f) 0xd4200000 ≡ false = grind in
+      rw (nret, nbrk, mask, ok)
+
+  pub store_argument : (fp limit i : ℕ) (v : Value) (arg : Argument s.mem fp limit i v)
+      → 8 ≤ i → i < 1024 → rg s 9 ≡ some v
+      → decode_step img s (send i) ≡ some (live (record s {
+          pc = s.pc + 4; mem = arg.storage.after;
+        }))
+  store_argument fp limit i v arg lo hi source =
+      let ins = send i in
+      let dest = record s { pc = s.pc + 4; mem = arg.storage.after } in
+      let wide : ins / 0x40000000 ≡ 3 = omega in
+      let writing : field ins 22 1 ≡ 0 = omega in
+      let reg : rd ins ≡ 9 = omega in
+      let base : rn ins ≡ 31 = omega in
+      let index : field ins 10 12 ≡ i - 8 = omega in
+      scaled ins dest omega omega
+        (rw (wide, writing, reg, base, index, arg.outgoing, source, arg.storage.written))
+
+-- Local allocations may intervene between the callee's prologue and its
+-- first load. Each extra region may already hold arbitrary local values.
+pub record Available (m : Stack) (d : ℕ) (v : Value) : Type 0 where
+  pub aligned : d % 8 ≡ 0
+  pub lower : 8 ≤ d
+  pub upper : d ≤ depth m
+  pub word : (img : Segment) → read img m (stack d) 8 ≡ some v
+
+pub saved_argument : (m : Stack) (fp limit i : ℕ) (v : Value)
+    (arg : Argument m fp limit i v) (saves : Bank Cell)
+    → Available (region (depth m + 16) saves arg.storage.after) (slot_depth m i) v
+saved_argument m fp limit i v arg saves = record {
+  aligned = arg.lane_aligned;
+  lower = omega only (arg.outside_locals);
+  upper = omega;
+  word = λ img. arg.storage.in_callee img saves;
+}
+
+pub deeper : (m : Stack) (d : ℕ) (v : Value) (k : ℕ) (locals : Bank Cell)
+    → Available m d v → depth m ≤ k → Available (region k locals m) d v
+deeper m d v k locals previous grows =
+    let zero : lane d ≡ 0 = omega only (previous.aligned) in
+    let lo = previous.lower in
+    let hi = previous.upper in
+    let room : in_range (region k locals m) d 8 ≡ true = grind in
+    let was : in_range m d 8 ≡ true = grind in
+    let prior : ltb (depth m) d ≡ false = grind in
+    record {
+      aligned = previous.aligned;
+      lower = lo;
+      upper = omega;
+      word = λ img. rw (room, zero, prior) (rw (was, zero) at (previous.word img));
+    }
+
+installed_register : (s : Cpu) (write : Option (Bank Value)) (new : Bank Value)
+    → write ≡ some new
+    → (write >>= λ r. some (record s { regs = r })) ≡ some (record s { regs = new })
+installed_register s write new done = rw done
+
+pub record Received (img : Segment) (s : Cpu) (i : ℕ) (v : Value) : Type 0 where
+  pub next : Cpu
+  pub decoded : decode_step img s (receive i) ≡ some (live next)
+  pub value : rg next 10 ≡ some v
+  pub pc : next.pc ≡ s.pc + 4
+  pub memory : next.mem ≡ s.mem
+  pub frame : next.fp ≡ s.fp
+  pub link : next.link ≡ s.link
+
+pub load_argument : (img : Segment) (s : Cpu) (m : Stack) (fp limit i : ℕ) (v : Value)
+    (arg : Argument m fp limit i v) → 8 ≤ i → i < 1024
+    → s.fp ≡ stack (depth m + 16) → Available s.mem (slot_depth m i) v
+    → Received img s i v
+load_argument img s m fp limit i v arg lo hi frame ready =
+    let ins = receive i in
+    let wide : ins / 0x40000000 ≡ 3 = omega in
+    let reading : field ins 22 1 ≡ 1 = omega in
+    let reg : rd ins ≡ 10 = omega in
+    let base : rn ins ≡ 29 = omega in
+    let address : 8 * field ins 10 12 ≡ in_offset i = omega in
+    let bank = write_key 5 s.regs 10 v omega in
+    let dest = record s { pc = s.pc + 4; regs = bank.result } in
+    let done : set (record s { pc = s.pc + 4 }) 10 v ≡ some dest =
+      installed_register (record s { pc = s.pc + 4 }) (put 5 s.regs 10 v) bank.result bank.completed in
+    record {
+      next = dest;
+      decoded = scaled img s ins dest omega omega
+        (rw (wide, reading, reg, base, address, frame, arg.incoming, ready.word img) (rw frame at done));
+      value = bank.here;
+      pc = refl;
+      memory = refl;
+      frame = refl;
+      link = refl;
+    }

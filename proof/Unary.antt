@@ -1,0 +1,95 @@
+-- All choices of RattleMini.Words.Unary. The 64-bit extensions emit no
+-- instruction. The incoming value then has to be a genuine 64-bit word.
+from Build.A64 use Cpu, addv, cnt, reverse, rg
+from Build.Counting use leading, ones, trailing
+from Build.Image use Segment
+from Build.Machine use live, steps
+from Build.Operators use write, placed, fetched, inspect, View
+from Build.Storage use bits, modulus
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌%◌
+from Rattle.assembler.specs.Instructions use Bits8, Bits16, Bits32, Bits64
+from Rattle.assembler.specs.Loaded use sign_extend
+from RattleMini.Words use
+    Unary, count_ones, leading_zeros, sign_extend_from, trailing_zeros, zero_extend
+from RattleMiniProof.Machine.Meaning use apply_unary
+from native.Nat use mod-eq_of_lt, add-zero
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+abbrev pub code : Unary → List ℕ
+code (zero_extend Bits8) = [ 0xd3401d29 ]
+code (zero_extend Bits16) = [ 0xd3403d29 ]
+code (zero_extend Bits32) = [ 0xd3407d29 ]
+code (zero_extend Bits64) = []
+code (sign_extend_from Bits8) = [ 0x93401d29 ]
+code (sign_extend_from Bits16) = [ 0x93403d29 ]
+code (sign_extend_from Bits32) = [ 0x93407d29 ]
+code (sign_extend_from Bits64) = []
+code leading_zeros = [ 0xdac01129 ]
+code trailing_zeros = [ 0xdac00129, 0xdac01129 ]
+code count_ones = [ 0x9e670120, 0x0e205800, 0x0e31b800, 0x0e013c09 ]
+
+abbrev pub count : Unary → ℕ
+count (zero_extend Bits64) = 0
+count (sign_extend_from Bits64) = 0
+count trailing_zeros = 2
+count count_ones = 4
+count _ = 1
+
+abbrev pub end_pc : ℕ → Unary → ℕ
+end_pc pc (zero_extend Bits64) = pc
+end_pc pc (sign_extend_from Bits64) = pc
+end_pc pc trailing_zeros = pc + 4 + 4
+end_pc pc count_ones = pc + 4 + 4 + 4 + 4
+end_pc pc _ = pc + 4
+
+abbrev pub expected : Cpu → ℕ → ℕ → Option View
+expected s pc x = some (pc, some (bits x), rg s 10, s.mem, s.fp, s.link)
+
+-- The redundant sign mask for a full word is zero.
+full : (x : ℕ) → x < modulus → x ≡ sign_extend 64 x
+unfolding sign_extend
+full x fits = rw (mod-eq_of_lt fits, add-zero x) grind
+
+mod _ (img : Segment) where
+  pub correct : (s : Cpu) (op : Unary) (x : ℕ)
+      → x < modulus → placed img s.pc (code op)
+      → inspect (steps img (count op) (live (write s 9 x)))
+        ≡ expected (write s 9 x) (end_pc s.pc op) (apply_unary op x)
+  unfolding sign_extend
+  correct s (zero_extend Bits8) x _ h =
+      ap inspect (fetched img (write s 9 x) 0xd3401d29 0 h.0)
+  correct s (zero_extend Bits16) x _ h =
+      ap inspect (fetched img (write s 9 x) 0xd3403d29 0 h.0)
+  correct s (zero_extend Bits32) x _ h =
+      ap inspect (fetched img (write s 9 x) 0xd3407d29 0 h.0)
+  correct s (sign_extend_from Bits8) x _ h =
+      ap inspect (fetched img (write s 9 x) 0x93401d29 0 h.0)
+  correct s (sign_extend_from Bits16) x _ h =
+      ap inspect (fetched img (write s 9 x) 0x93403d29 0 h.0)
+  correct s (sign_extend_from Bits32) x _ h =
+      ap inspect (fetched img (write s 9 x) 0x93407d29 0 h.0)
+  correct s (zero_extend Bits64) x fits _ =
+      ap (expected (write s 9 x) s.pc) (sym (mod-eq_of_lt fits))
+  correct s (sign_extend_from Bits64) x fits _ =
+      ap (expected (write s 9 x) s.pc) (full x fits)
+  correct s leading_zeros x fits h =
+      ap inspect (fetched img (write s 9 x) 0xdac01129 0 h.0)
+        ∙ ap (expected (write s 9 x) (end_pc s.pc leading_zeros)) (leading 64 x fits)
+  correct s trailing_zeros x _ h =
+      let first = write s 9 x in
+      let second = write (record first { pc = s.pc + 4 }) 9 (reverse 64 x) in
+      ap inspect (fetched img first 0xdac00129 1 h.0
+        ∙ fetched img second 0xdac01129 0 h.1.0)
+        ∙ ap (expected (write s 9 x) (end_pc s.pc trailing_zeros)) (trailing 64 x)
+  correct s count_ones x _ h =
+      let first = write s 9 x in
+      let copied = record first { pc = s.pc + 4; vector = some x } in
+      let counted = record copied { pc = copied.pc + 4; vector = some (cnt 8 x) } in
+      let added = record counted { pc = counted.pc + 4; vector = some (addv 8 (cnt 8 x) % 256) } in
+      ap inspect (fetched img first 0x9e670120 3 h.0
+        ∙ fetched img copied 0x0e205800 2 h.1.0
+        ∙ fetched img counted 0x0e31b800 1 h.1.1.0
+        ∙ fetched img added 0x0e013c09 0 h.1.1.1.0)
+        ∙ ap (expected (write s 9 x) (end_pc s.pc count_ones)) (ones x)

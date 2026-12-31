@@ -1,0 +1,184 @@
+-- The input to the proof is the entire file, not a disassembly or an exit code.
+-- Each packet holds 64 consecutive little-endian bytes. A radix path selects
+-- a packet by the low bit of its index first. All offsets below are in bytes.
+from Prim.Native.Nat use bit_or, bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLemmas.Tests use if◌then◌else◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, true, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+
+pub data Packets : Type 0 where
+  blank : Packets
+  packet : ℕ → Packets
+  split : Packets → Packets → Packets
+
+abbrev pub fetch : Packets → ℕ → ℕ
+fetch blank _ = 0
+fetch (packet n) i = cond (eqb i 0) n 0
+fetch (split l r) i = cond (eqb (i % 2) 0) (fetch l (i / 2)) (fetch r (i / 2))
+
+pub record Image : Type 0 where
+  pub size : ℕ
+  pub contents : Packets
+
+pub record Segment : Type 0 where
+  pub file : Image
+  pub start : ℕ
+  pub limit : ℕ
+  pub mapped : ℕ
+  pub entry : ℕ
+
+mod _ (f : Image) where
+  abbrev pub octet : ℕ → ℕ
+  octet i = fetch f.contents (i / 64) / (2 ^ (8 * (i % 64))) % 256
+
+  -- Called only at a multiple of four, never crossing a packet boundary.
+  abbrev pub u32 : ℕ → ℕ
+  u32 i = fetch f.contents (i / 64) / (2 ^ (8 * (i % 64))) % 0x100000000
+
+  abbrev pub u64 : ℕ → ℕ
+  u64 i = u32 i + 0x100000000 * u32 (i + 4)
+
+  abbrev name : ℕ → ℕ → ℕ → Bool
+  name p a b = eqb (u64 p) a && eqb (u64 (p + 8)) b
+
+  -- Only regular read-only data and unwind information may follow __text.
+  abbrev other_sections : ℕ → ℕ → ℕ → ℕ → Bool
+  other_sections zero _ _ _ = true
+  other_sections (suc k) p lo bound =
+      (name p 0x74736e6f635f5f 0 || name p 0x646e69776e755f5f 0x6f666e695f
+        || name p 0x6172665f68655f5f 0x656d)
+      && name (p + 16) 0x545845545f5f 0
+      && eqb (u64 (p + 32)) (0x100000000 + u32 (p + 48))
+      && leb lo (u32 (p + 48)) && leb (u32 (p + 48) + u64 (p + 40)) bound
+      && eqb (u32 (p + 60)) 0
+      && eqb (u32 (p + 64) % 256) 0
+      && other_sections k (p + 80) (u32 (p + 48) + u64 (p + 40)) bound
+
+  -- Link-edit data never overlaps executable bytes. Variable-size tables
+  -- are checked against the file even when dyld will not consult them.
+  abbrev within : ℕ → ℕ → Bool
+  within off length = leb (u64 152) off && leb (off + length) f.size
+
+  abbrev metadata : ℕ → Bool
+  metadata p = eqb (u32 (p + 4)) 16 && within (u32 (p + 8)) (u32 (p + 12))
+
+  abbrev no_fixups : ℕ → Bool
+  no_fixups p =
+      let base = u32 (p + 8) in
+      let starts = base + u32 (base + 4) in
+      metadata p && eqb (base % 4) 0 && eqb (starts % 4) 0
+      && leb (base + 28) starts && leb (starts + 16) (base + u32 (p + 12))
+      && eqb (u32 base) 0 && eqb (u32 (base + 16)) 0
+      && eqb (u32 starts) 3 && eqb (u32 (starts + 4)) 0
+      && eqb (u32 (starts + 8)) 0 && eqb (u32 (starts + 12)) 0
+
+  abbrev dylib : ℕ → Bool
+  dylib p =
+      eqb (u32 (p + 4)) 56 && eqb (u32 (p + 8)) 24
+      && name (p + 24) 0x62696c2f7273752f 0x7473795362696c2f
+      && name (p + 40) 0x6c79642e422e6d65 0x6269
+
+  -- One distinct bit per recognized command. Zero rejects the command.
+  abbrev classify : ℕ → ℕ → ℕ → ℕ
+  classify p tag bytes =
+      if eqb tag 0x2 && eqb bytes 24
+          && within (u32 (p + 8)) (16 * u32 (p + 12))
+          && within (u32 (p + 16)) (u32 (p + 20)) then 1
+      else if eqb tag 0xb && eqb bytes 80 && eqb (u32 (p + 28)) 0
+          && eqb (u32 (p + 60)) 0 && eqb (u32 (p + 68)) 0 && eqb (u32 (p + 76)) 0 then 2
+      else if eqb tag 0xe && eqb bytes 32 && eqb (u32 (p + 8)) 12
+          && name (p + 12) 0x62696c2f7273752f 0x646c79642f then 4
+      else if eqb tag 0x1b && eqb bytes 24 then 8
+      else if eqb tag 0x32 && eqb (u32 (p + 8)) 1
+          && eqb bytes (24 + 8 * u32 (p + 20)) then 16
+      else if eqb tag 0x2a && eqb bytes 16 then 32
+      else if eqb tag 0x80000028 && eqb bytes 24 && eqb (u64 (p + 16)) 0 then 64
+      else if eqb tag 0xc && dylib p then 128
+      else if eqb tag 0x26 && metadata p then 256
+      else if eqb tag 0x29 && metadata p && eqb (u32 (p + 12)) 0 then 512
+      else if eqb tag 0x1d && metadata p && ltb 0 (u32 (p + 12)) then 1024
+      else if eqb tag 0x80000034 && no_fixups p then 2048
+      else if eqb tag 0x80000033 && metadata p then 4096
+      else 0
+
+  -- Require dyld, a macOS build, LC_MAIN, libSystem and a signature blob.
+  -- Signature verification itself is performed by the operating system.
+  abbrev commands : ℕ → ℕ → ℕ → ℕ → ℕ → Option ℕ
+  commands zero pos end seen entry =
+      only_if (eqb pos end && eqb (bit_and seen 0x4d4) 0x4d4 && ltb 0 entry) entry
+  commands (suc n) pos end seen entry = do
+    let tag = u32 pos
+    let bytes = u32 (pos + 4)
+    _ ← only_if (leb 8 bytes && eqb (bytes % 8) 0 && leb (pos + bytes) end) tt
+    let bit = classify pos tag bytes
+    _ ← only_if (ltb 0 bit && eqb (bit_and bit seen) 0) tt
+    commands n (pos + bytes) end (bit_or bit seen) (cond (eqb bit 64) (u64 (pos + 8)) entry)
+
+  abbrev header : Bool
+  header =
+      leb 416 f.size && eqb (u32 0) 0xfeedfacf && eqb (u32 4) 0x100000c
+      && eqb (u32 8) 0 && eqb (u32 12) 2 && leb 4 (u32 16) && leb (u32 16) 128
+      && eqb (u32 24) 0x200085 && eqb (u32 28) 0
+      -- __PAGEZERO
+      && eqb (u32 32) 25 && eqb (u32 36) 72 && name 40 0x455a454741505f5f 0x4f52
+      && eqb (u64 56) 0 && eqb (u64 64) 0x100000000
+      && eqb (u64 72) 0 && eqb (u64 80) 0 && eqb (u64 88) 0 && eqb (u64 96) 0
+      -- __TEXT
+      && eqb (u32 104) 25 && name 112 0x545845545f5f 0
+      && eqb (u64 128) 0x100000000 && eqb (u64 136) (u64 152)
+      && eqb (u64 144) 0 && eqb (u64 152 % 16384) 0 && leb (u64 152) f.size
+      && leb (u64 152) 0x100000000
+      && eqb (u32 160) 5 && eqb (u32 164) 5 && eqb (u32 172) 0
+
+  abbrev linkedit : ℕ → ℕ → Bool
+  linkedit p bound =
+      eqb (u32 p) 25 && eqb (u32 (p + 4)) 72
+      && name (p + 8) 0x44454b4e494c5f5f 0x5449
+      && eqb (u64 (p + 24)) (0x100000000 + bound) && eqb (u64 (p + 40)) bound
+      && leb (bound + u64 (p + 48)) f.size && leb (u64 (p + 48)) (u64 (p + 32))
+      && eqb (u32 (p + 56)) 1 && eqb (u32 (p + 60)) 1 && eqb (u64 (p + 64)) 0
+
+  abbrev pub locate : Option ℕ
+  locate = do
+    _ ← only_if header tt
+    let count = u32 168
+    let bound = u64 152
+    let end = 32 + u32 20
+    let link = 176 + 80 * count
+    _ ← only_if (leb 1 count && leb count 8 && eqb (u32 108) (72 + 80 * count)
+        && leb (link + 72) end && leb end bound && linkedit link bound) tt
+    let start = u32 224
+    let limit = start + u64 216
+    _ ← only_if (name 176 0x747865745f5f 0 && name 192 0x545845545f5f 0
+        && eqb (u64 208) (start + 0x100000000) && leb end start && leb limit bound
+        && eqb (start % 4) 0 && eqb (limit % 4) 0 && eqb (u32 236) 0
+        && eqb (u32 240) 0x80000400 && other_sections (count - 1) 256 limit bound) tt
+    commands (u32 16 - 3) (link + 72) end 0 0
+
+  -- Keep file identity and the executable bounds visible to the proof of
+  -- every fetch, independently of the layout of the other load commands.
+  abbrev pub layout : ℕ → Segment
+  layout pc = record {
+    file = f;
+    start = u32 224;
+    limit = u32 224 + u64 216;
+    mapped = u64 152;
+    entry = pc;
+  }
+
+  abbrev pub fits : Segment → Bool
+  fits s = leb s.start s.entry && ltb s.entry s.limit && eqb (s.entry % 4) 0
+      && leb s.limit s.mapped && leb s.mapped f.size
+
+  abbrev pub attach : Option ℕ → Option Segment
+  attach none = none
+  attach (some pc) = only_if (fits (layout pc)) (layout pc)
+
+  abbrev pub load : Option Segment
+  load = attach locate
+
+abbrev pub instruction : Segment → ℕ → Option ℕ
+instruction s pc =
+    only_if (leb s.start pc && leb (pc + 4) s.limit && eqb (pc % 4) 0) (u32 s.file pc)

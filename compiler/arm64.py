@@ -186,19 +186,59 @@ class Writer:
             self.branch(t[1], t[2], t[3], self.word)
         elif k == "compare_bytes":
             self.triple(*t[1:])
-            self.lib_args()
-            self.op("bl _memcmp")
-            self.op("cmp w0, #0")
-            self.op("cset x9, gt")
-            self.op("cset x10, lt")
-            self.op("sub x9, x9, x10")
+            self.compare_bytes()
         else:
             raise BuildError(f"unsupported word {k!r}")
 
-    def lib_args(self):
-        self.op("mov x0, x9")
-        self.op("mov x1, x10")
-        self.op("mov x2, x11")
+    def compare_bytes(self):
+        # Keep the complete comparison in the proved instruction stream.
+        loop, same, different, done = [self.local() for _ in range(4)]
+        self.op("cbnz x11, " + loop)
+        self.label(same)
+        self.op("mov x9, xzr")
+        self.op("b " + done)
+        self.label(loop)
+        self.op("ldrb w12, [x9], #1")
+        self.op("ldrb w13, [x10], #1")
+        self.op("cmp x12, x13")
+        self.op("b.ne " + different)
+        self.op("sub x11, x11, #1")
+        self.op("cbnz x11, " + loop)
+        self.op("b " + same)
+        self.label(different)
+        self.op("cset x9, gt")
+        self.op("cset x10, lt")
+        self.op("sub x9, x9, x10")
+        self.label(done)
+
+    def bulk(self, move):
+        # x9 destination, x10 source/fill, x11 count. Copy high addresses
+        # first if a higher destination might overlap the source.
+        start, forward, reverse, done = [self.local() for _ in range(4)]
+        self.op("cbnz x11, " + start)
+        self.op("b " + done)
+        self.label(start)
+        if move:
+            self.op("cmp x9, x10")
+            self.op("b.eq " + done)
+            self.op("b.lo " + forward)
+            self.op("add x9, x9, x11")
+            self.op("add x10, x10, x11")
+            self.label(reverse)
+            self.op("sub x10, x10, #1")
+            self.op("sub x9, x9, #1")
+            self.op("ldrb w12, [x10]")
+            self.op("strb w12, [x9]")
+            self.op("sub x11, x11, #1")
+            self.op("cbnz x11, " + reverse)
+            self.op("b " + done)
+        self.label(forward)
+        if move:
+            self.op("ldrb w12, [x10], #1")
+        self.op("strb w12, [x9], #1" if move else "strb w10, [x9], #1")
+        self.op("sub x11, x11, #1")
+        self.op("cbnz x11, " + forward)
+        self.label(done)
 
     def copy_reg(self, n):
         """Copy fixed size from [x10] to [x9]. Equal addresses are OK."""
@@ -251,8 +291,7 @@ class Writer:
                 self.copy_reg(n)
         elif k in ("move_bytes", "fill_bytes"):
             self.triple(*t[1:])
-            self.lib_args()
-            self.op("bl " + ("_memmove" if k == "move_bytes" else "_memset"))
+            self.bulk(k == "move_bytes")
         elif k == "spread":
             _, dst, n, count = t
             nat(nat(n) * nat(count), MAX_FRAME)
@@ -404,7 +443,7 @@ class Writer:
                 raise BuildError(f"unsupported static data chunk {tag(t)}")
 
     def assembly(self, entry=None, exports=None):
-        self.line("// Rattle stage0 -> Mach IR -> Darwin arm64. Experimental, unproved.")
+        self.line("// Rattle stage0 -> Mach IR -> Darwin arm64. Proofs refer to the linked image.")
         self.line(".text")
         if entry is not None:
             _, params, result, _ = unpack(self.parts[entry], "procedure", 4)

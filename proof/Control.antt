@@ -1,0 +1,164 @@
+-- PC-relative control transfer, with signed word displacements. The
+-- arithmetic premises below use ordinary byte addresses, without wrap.
+from Build.A64 use Cpu, condition, field, rd, rg, sign_extend
+from Build.Image use Segment, instruction
+from Build.Machine use decode_step, live, steps, tick
+from Build.Storage use bits, mapped, modulus
+from Prim.Native.Nat use bit_and, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌%◌, ◌<◌, ◌≤◌
+from native.Bits use bit_laws
+from native.Bool use eqb, ltb
+from std.Bool use Bool, true, false, cond, not
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+-- A forward displacement of zero is a branch to this very instruction.
+abbrev pub Reaches : ℕ → ℕ → ℕ → ℕ → Type 0
+Reaches pc target half imm =
+    ((imm < half) × (target ≡ pc + 4 * imm))
+      ⊎ ((half ≤ imm) × (imm < half * 2) × (target + 4 * (half * 2 - imm) ≡ pc))
+
+abbrev pub branch : Bool → ℕ → ℕ
+branch false imm = 0x14000000 + imm
+branch true imm = 0x94000000 + imm
+
+pub destination26 : (pc target imm : ℕ)
+    → target < modulus → Reaches pc target 0x2000000 imm
+    → (pc + 4 * sign_extend 26 imm) % modulus ≡ target
+destination26 pc target imm small displacement =
+    elim displacement [
+      | inl forward ↦
+        let pos : ltb imm 0x2000000 ≡ true = grind in
+        rw pos (omega (forward.1))
+      | inr back ↦
+        let neg : ltb imm 0x2000000 ≡ false = grind in
+        rw neg (omega (back.1, back.2))
+    ]
+
+pub destination19 : (pc target imm : ℕ)
+    → target < modulus → Reaches pc target 0x40000 imm
+    → (pc + 4 * sign_extend 19 imm) % modulus ≡ target
+destination19 pc target imm small displacement =
+    elim displacement [
+      | inl forward ↦
+        let pos : ltb imm 0x40000 ≡ true = grind in
+        rw pos (omega (forward.1))
+      | inr back ↦
+        let neg : ltb imm 0x40000 ≡ false = grind in
+        rw neg (omega (back.1, back.2))
+    ]
+
+-- Exactly these earlier cases of the instruction decoder are ruled out
+-- before it tests an opcode for a branch.
+record Skips (ins : ℕ) : Type 0 where
+  nret : eqb ins 0xd65f03c0 ≡ false
+  nbrk : eqb (bit_and ins 0xffe0001f) 0xd4200000 ≡ false
+  nmem : eqb (bit_and ins 0x3f800000) 0x39000000 ≡ false
+  npush : eqb ins 0xf81f0fe9 ≡ false
+  npop : eqb ins 0xf84107e9 ≡ false
+  ntrans : eqb (bit_and ins 0x3fa00000) 0x38000000 ≡ false
+  nsub : eqb (bit_and ins 0xff800000) 0xd1000000 ≡ false
+  nadd : eqb (bit_and ins 0xff800000) 0x91000000 ≡ false
+
+skips : (ins : ℕ)
+    → (((0x14000000 ≤ ins) × (ins < 0x18000000))
+        ⊎ ((0x94000000 ≤ ins) × (ins < 0x98000000)))
+      ⊎ (((0xb5000000 ≤ ins) × (ins < 0xb6000000))
+        ⊎ ((0x54000000 ≤ ins) × (ins < 0x55000000)))
+    → Skips ins
+skips ins shape = record {
+    nret = grind;
+    nbrk = grind bit_laws;
+    nmem = grind bit_laws;
+    npush = grind;
+    npop = grind;
+    ntrans = grind bit_laws;
+    nsub = grind bit_laws;
+    nadd = grind bit_laws;
+  }
+
+mod _ (img : Segment) (s : Cpu) where
+  taken : (ins imm target : ℕ) (plain : Bool)
+      → ((0x14000000 ≤ ins) × (ins < 0x18000000))
+          ⊎ ((0x94000000 ≤ ins) × (ins < 0x98000000))
+      → ltb ins 0x80000000 ≡ plain
+      → ins % 0x4000000 ≡ imm → target < modulus → Reaches s.pc target 0x2000000 imm
+      → decode_step img s ins ≡ some (live (record s {
+          pc = target; link = cond plain s.link (mapped (s.pc + 4));
+        }))
+  taken ins imm target plain shape branch_type index small dest =
+      let pre = skips ins (inl shape) in
+      let hit : eqb (bit_and ins 0x7c000000) 0x14000000 ≡ true = grind bit_laws in
+      rw (pre.nret, pre.nbrk, pre.nmem, pre.npush, pre.npop,
+          pre.ntrans, pre.nsub, pre.nadd, hit, branch_type, index,
+        destination26 s.pc target imm small dest)
+
+  pub direct : (imm target : ℕ) (link : Bool)
+      → Reaches s.pc target 0x2000000 imm → target < modulus
+      → instruction img s.pc ≡ some (branch link imm)
+      → tick img s ≡ live (record s {
+          pc = target; link = cond link (mapped (s.pc + 4)) s.link;
+        })
+  direct imm target false dest small found =
+      let fits : imm < 0x4000000 = grind in
+      let i = branch false imm in
+      let step = taken i imm target true (inl (omega, omega)) grind omega small dest in
+      rw (found, step)
+  direct imm target true dest small found =
+      let fits : imm < 0x4000000 = grind in
+      let i = branch true imm in
+      let step = taken i imm target false (inr (omega, omega)) grind omega small dest in
+      rw (found, step)
+
+  pub nonzero : (reg imm target n : ℕ) → reg < 32 → rg s reg ≡ some (bits n)
+      → Reaches s.pc target 0x40000 imm → target < modulus
+      → instruction img s.pc ≡ some (0xb5000000 + imm * 32 + reg)
+      → tick img s ≡ live (record s { pc = cond (not (eqb n 0)) target (s.pc + 4) })
+  nonzero reg imm target n valid source dest small found =
+      let ins = 0xb5000000 + imm * 32 + reg in
+      let fits : imm < 0x80000 = grind in
+      let pre = skips ins (inr (inl (omega, omega))) in
+      let nb : eqb (bit_and ins 0x7c000000) 0x14000000 ≡ false = grind bit_laws in
+      let hit : eqb (bit_and ins 0xff000000) 0xb5000000 ≡ true = grind bit_laws in
+      let selected : rd ins ≡ reg = omega in
+      let index : field ins 5 19 ≡ imm = omega in
+      rw (found, pre.nret, pre.nbrk, pre.nmem, pre.npush, pre.npop,
+          pre.ntrans, pre.nsub, pre.nadd, nb, hit,
+          selected, source, index, destination19 s.pc target imm small dest)
+
+  pub conditional : (cc imm target : ℕ) (taken : Bool) → cc < 16 → condition s cc ≡ some taken
+      → Reaches s.pc target 0x40000 imm → target < modulus
+      → instruction img s.pc ≡ some (0x54000000 + imm * 32 + cc)
+      → tick img s ≡ live (record s { pc = cond taken target (s.pc + 4) })
+  conditional cc imm target flag valid source dest small found =
+      let ins = 0x54000000 + imm * 32 + cc in
+      let fits : imm < 0x80000 = grind in
+      let pre = skips ins (inr (inr (omega, omega))) in
+      let nb : eqb (bit_and ins 0x7c000000) 0x14000000 ≡ false = grind bit_laws in
+      let ncb : eqb (bit_and ins 0xff000000) 0xb5000000 ≡ false = grind bit_laws in
+      let hit : eqb (bit_and ins 0xff000010) 0x54000000 ≡ true = grind bit_laws in
+      let selected : ins % 16 ≡ cc = omega in
+      let index : field ins 5 19 ≡ imm = omega in
+      rw (found, pre.nret, pre.nbrk, pre.nmem, pre.npush, pre.npop,
+          pre.ntrans, pre.nsub, pre.nadd, nb, ncb, hit,
+          selected, source, index, destination19 s.pc target imm small dest)
+mod _ (img : Segment) (s : Cpu) where
+  -- Writer.branch uses a nearby CBNZ to skip one longer-range B. The
+  -- true path starts at pc+8. The false path is relative to pc+4.
+  pub if_true : (n : ℕ) → rg s 9 ≡ some (bits n) → 0 < n → s.pc + 8 < modulus
+      → instruction img s.pc ≡ some 0xb5000049
+      → steps img 1 (live s) ≡ live (record s { pc = s.pc + 8 })
+  if_true n test positive small found =
+      let taken = nonzero img s 9 2 (s.pc + 8) n omega test (inl (omega, refl)) small found in
+      let yes : eqb n 0 ≡ false = grind in
+      rw yes at taken
+
+  pub if_false : (imm target : ℕ) → rg s 9 ≡ some (bits 0) → s.pc + 8 < modulus
+      → instruction img s.pc ≡ some 0xb5000049
+      → Reaches (s.pc + 4) target 0x2000000 imm → target < modulus
+      → instruction img (s.pc + 4) ≡ some (branch false imm)
+      → steps img 2 (live s) ≡ live (record s { pc = target })
+  if_false imm target test room found dest small placed =
+      let untaken = nonzero img s 9 2 (s.pc + 8) 0 omega test (inl (omega, refl)) room found in
+      let next = record s { pc = s.pc + 4 } in
+      rw untaken (direct img next imm target false dest small placed)

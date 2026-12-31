@@ -1,0 +1,73 @@
+-- Adapted from RattleMachineTests.Run and its construction of by_running.
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Specialize to main without arguments, but make the step limit explicit.
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Operations use Invocation, call
+from RattleDenotation.Program use Program, no_foreign_code
+from RattleLanguage.Syntax use u8, int, Static
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use int as integer
+from RattleLanguage.Options use bind
+from RattleIntegers.Integer use pos
+from RattleMachine.Machine use MayEnd, returned, start
+from RattleMachineTests.Script use no_scripts
+from RattleMachineTests.Run use
+    first_state, state_of, Ending, Finishes, first_memory, placement, run
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use Result, done
+from RattleMini.Source use Source
+from RattleTrees.Proofs.Tree use root-node
+from std.List use List, []
+from std.Option use Option, some, none
+from std.Path use refl, ◌≡◌, ap, subst, ◌∙◌
+
+abbrev pub program : Source → List Static → Program
+program src statics = record {
+  declarations = src.declarations;
+  functions = src.functions;
+  statics = statics;
+  system_calls = λ _. none;
+  foreign = no_foreign_code;
+}
+
+abbrev pub entry : Source → Invocation
+entry src = call (record { id = src.main; generic_args = [] }) [] (scalar (int u8))
+
+abbrev pub Returns : Program → Invocation → ℕ → Type 0
+Returns p main n = MayEnd p main (returned (integer u8 (pos n))) []
+
+mod _ (p : Program) (main : Invocation) (fuel : ℕ) where
+  abbrev pub last_from : Result Memory → Option (Ending p (no_scripts p))
+  last_from (done memory) =
+      bind (run p (no_scripts p) fuel [] (first_state p (no_scripts p) main [] memory))
+        λ finished. some finished.0
+  last_from _ = none
+
+  abbrev Possible : Option (Ending p (no_scripts p)) → Type 0
+  Possible (some last) = MayEnd p main last.0 last.1
+  Possible none = Unit
+
+  possible_from : (memory : Memory)
+      → first_memory p (no_scripts p) ≡ done memory
+      → (finishes : Finishes p (no_scripts p)
+          (state_of p (no_scripts p) (first_state p (no_scripts p) main [] memory)))
+      → Possible (bind finishes λ finished. some finished.0)
+  possible_from _ _ none = tt
+  possible_from memory first (some (_, steps)) =
+      (state_of p (no_scripts p) (first_state p (no_scripts p) main [] memory),
+      (placement p (no_scripts p), ap (start main) first ∙ rw root-node), steps tt)
+
+  possible : (first : Result Memory) → first_memory p (no_scripts p) ≡ first
+      → Possible (last_from first)
+  possible (done memory) first = possible_from memory first
+      (run p (no_scripts p) fuel [] (first_state p (no_scripts p) main [] memory))
+  possible _ _ = tt
+
+  abbrev pub outcome : Option (Ending p (no_scripts p))
+  outcome = last_from (first_memory p (no_scripts p))
+
+  pub witness : (n : ℕ)
+      → outcome ≡ some (returned (integer u8 (pos n)), [])
+      → Returns p main n
+  witness n found = subst Possible found (possible (first_memory p (no_scripts p)) refl)

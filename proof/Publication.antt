@@ -1,0 +1,43 @@
+-- Statement about source and file octets only. The search index used by the
+-- proof is a witness inside the conclusion, not part of its public input.
+from Build.A64 use Cpu
+from Build.Bytes use unpack
+from Build.Compiler use Producer
+from Build.Execution use Trace
+from Build.Image use Image
+from Build.Machine use live
+from Build.Observation use SameStatus
+from Build.Reference use Library, PreservesIn, compile_in, source_in_library
+from Build.Replay use FileStep, step_from_file
+from Prim.Native.Nat use ℕ, suc
+from std.List use List
+from std.Option use some
+from std.Path use ◌≡◌
+
+pub record Published (lib : Library) (source raw : List ℕ) (code : ℕ) : Type 0 where
+  pub image : Image
+  pub exact : unpack image ≡ raw
+  pub correct : PreservesIn lib source image
+  pub agrees : SameStatus correct.compiled code
+  pub replay : (t : Trace agrees.1.segment) (i : ℕ) (s : Cpu)
+      → t.at i ≡ live s → FileStep agrees.1.segment raw s (t.at (suc i))
+
+pub publish : (lib : Library) (source raw : List ℕ) (file : Image) (code : ℕ)
+    → unpack file ≡ raw → (c : PreservesIn lib source file)
+    → SameStatus c.compiled code → Published lib source raw code
+publish lib source raw file code exact c both = record {
+    image = file;
+    exact = exact;
+    correct = c;
+    agrees = both;
+    replay = step_from_file file raw exact code both.1;
+  }
+
+pub source_to_file : (lib : Library) (source raw : List ℕ) (mir_fuel arm_fuel : ℕ)
+    (producer : Producer) (file : Image)
+    → compile_in lib source mir_fuel arm_fuel producer ≡ some file
+    → unpack file ≡ raw → ((code : ℕ) × Published lib source raw code)
+source_to_file lib source raw mir_fuel arm_fuel producer file ok exact =
+    let c = source_in_library lib source mir_fuel arm_fuel producer file ok in
+    let run = c.compiled.correct in
+    (run.status, publish lib source raw file run.status exact c (run.source, run.target))

@@ -1,0 +1,152 @@
+-- Recompute the reference translation of an entire one-file program.
+-- No precomputed application MIR or identifier is an input to this definition.
+from Build.Compiler use Producer, compile, compiler_correct
+from Build.Image use Image
+from Build.Refinement use Compiled
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from Rattle.limits.specs.TheConstants use DEFAULT_MACRO_DEPTH, DEFAULT_SEARCH_DEPTH, DEFAULT_TYPE_DEPTH
+from RattleMini.Source use Source
+from RattleReference.Darwin use apple_arm64
+from RattleReference.Encoding.BuiltIn use Definition, of_static
+from RattleReference.Names.Items use no_items, no_item
+from RattleReference.Prelude use all, same_text, text
+from RattleStage0 use
+    Parsed, Named, Translated, built_in_traits, definers, files_of, items_of, main_id, name_crate,
+    parse_pieces, program_of, then_named, translate_batch
+from native.Bool use eqb, ltb
+from native.List use get_or, length, take
+from std.Bool use Bool, false, true, cond, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use some, none, Option, none-ne-some
+from std.Path use refl, ◌≡◌
+
+abbrev clean : {A : Type 0} → List A → Bool
+clean [] = true
+clean _ = false
+
+abbrev ids : List Definition → List ℕ
+ids [] = []
+ids (of_static s ∷ rest) = s.id ∷ ids rest
+ids (_ ∷ rest) = ids rest
+
+-- The LF-terminated target line is also the entire empty core.
+abbrev header : List ℕ
+header = [
+  35, 33, 91, 116, 97, 114, 103, 101, 116, 115, 40, 34, 97, 97, 114,
+  99, 104, 54, 52, 45, 109, 97, 99, 111, 115, 34, 41, 93, 10 ]
+
+abbrev input_form : List ℕ → Bool
+input_form bytes = same_text (take (length header) bytes) header
+    && eqb (get_or bytes (length bytes - 1) 0) 10
+    && all (λ n. ltb n 256) bytes
+
+abbrev core_syntax : Parsed
+core_syntax = parse_pieces [ ([], header) ]
+
+abbrev core : Named
+core = name_crate
+    (no_items (record { max_type_depth = DEFAULT_TYPE_DEPTH })
+      (record { search_depth = DEFAULT_SEARCH_DEPTH; max_macro_depth = DEFAULT_MACRO_DEPTH }))
+    (record { name = text "core"; dependencies = []; files = [] })
+    (files_of [ core_syntax ]) []
+
+-- The library is either computed from the header, or a fixed external
+-- context. Batches provide BOTH the lookup map and the list of statics.
+-- In neither case can the producer supply the app's parsed AST, its MIR,
+-- list of statics, function IDs, or name environment.
+pub data Batches : Type 0 where
+  leaf : Translated → Batches
+  cut : ℕ → Batches → Batches → Batches
+
+abbrev lookup : Batches → ℕ → Translated
+lookup (leaf b) _ = b
+lookup (cut limit l r) i = cond (ltb i limit) (lookup l i) (lookup r i)
+
+abbrev defs : Batches → List Definition
+defs (leaf b) = b.definitions
+defs (cut _ l r) = defs l ++ defs r
+
+abbrev valid : Batches → Bool
+valid (leaf b) = clean b.failures
+valid (cut _ l r) = valid l && valid r
+
+abbrev skipped : Batches → ℕ
+skipped (leaf b) = length b.skipped
+skipped (cut _ l r) = skipped l + skipped r
+
+pub data Library : Type 0 where
+  bare : Library
+  with_core : Named → Batches → Library
+
+pub record Reference : Type 0 where
+  pub valid : Bool
+  pub mir : Source
+  pub statics : List ℕ
+
+abbrev project : Named → Batches → Bool → List ℕ → Reference
+project names batches ready bytes =
+    let earlier = items_of (then_named (λ _. no_item) names) names in
+    let parsed = parse_pieces [ ([], bytes) ] in
+    let app = name_crate earlier
+      (record { name = text "app"; dependencies = []; files = [] }) (files_of [ parsed ]) [] in
+    let items = items_of (then_named (then_named (λ _. no_item) names) app) app in
+    let translated = translate_batch items earlier.count items.count in
+    record {
+      valid = input_form bytes && ready && clean names.failures && valid batches
+          && clean parsed.failures && clean app.failures && ltb 0 (main_id items)
+          && clean translated.failures && clean translated.skipped;
+      mir = program_of (record { max_type_depth = DEFAULT_TYPE_DEPTH })
+          (built_in_traits items) (definers items) (main_id items)
+          (λ i. cond (ltb i earlier.count) (lookup batches i) translated);
+      statics = ids (defs batches ++ translated.definitions);
+    }
+
+abbrev pub reference : Library → List ℕ → Reference
+reference bare bytes =
+    let earlier = items_of (then_named (λ _. no_item) core) core in
+    let base = translate_batch earlier 0 earlier.count in
+    project core (leaf base) (clean core_syntax.failures && clean base.skipped) bytes
+reference (with_core names batches) bytes =
+    let earlier = items_of (then_named (λ _. no_item) names) names in
+    project names batches (eqb earlier.count 18059 && eqb (skipped batches) 101) bytes
+
+darwin : (lib : Library) (bytes : List ℕ) → (reference lib bytes).mir.declarations.target ≡ apple_arm64
+darwin bare _ = refl
+darwin (with_core _ _) _ = refl
+
+pub record PreservesIn (lib : Library) (bytes : List ℕ) (file : Image) : Type 0 where
+  pub accepted : (reference lib bytes).valid ≡ true
+  pub compiled : Compiled (reference lib bytes).mir (reference lib bytes).statics file
+
+mod _ (lib : Library) (bytes : List ℕ) (mir_fuel arm_fuel : ℕ) (producer : Producer) where
+  abbrev if_valid : Bool → Option Image
+  if_valid false = none
+  if_valid true = compile (reference lib bytes).mir (reference lib bytes).statics
+      mir_fuel arm_fuel producer
+
+  abbrev pub compile_in : Option Image
+  compile_in = if_valid (reference lib bytes).valid
+
+  from_valid : (file : Image) (ok : Bool) → (reference lib bytes).valid ≡ ok
+      → if_valid ok ≡ some file → PreservesIn lib bytes file
+  from_valid file false _ e = absurd (none-ne-some file e)
+  from_valid file true h accepted = record {
+    accepted = h;
+    compiled = compiler_correct (reference lib bytes).mir (reference lib bytes).statics
+        mir_fuel arm_fuel (darwin lib bytes) file producer accepted;
+  }
+
+  pub source_in_library : (file : Image) → compile_in ≡ some file → PreservesIn lib bytes file
+  source_in_library file = from_valid file (reference lib bytes).valid refl
+
+-- The default theorem has no external core as a parameter.
+abbrev pub Preserves : List ℕ → Image → Type 0
+Preserves = PreservesIn bare
+
+abbrev pub compile_bytes : List ℕ → ℕ → ℕ → Producer → Option Image
+compile_bytes = compile_in bare
+
+pub source_to_image : (bytes : List ℕ) (mir_fuel arm_fuel : ℕ)
+    (producer : Producer) (file : Image)
+    → compile_bytes bytes mir_fuel arm_fuel producer ≡ some file → Preserves bytes file
+source_to_image = source_in_library bare

@@ -1,0 +1,182 @@
+-- The stack grows down from the incoming SP. 'stack d' denotes SP₀ - d.
+-- Every SP decrement creates fresh, undefined storage. Restoring SP discards
+-- it, including spilled temporaries. A token cannot be forged from a number.
+from Build.Image use Segment, octet
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from RattleLanguage.Options use only_if, ◌>>=◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, true, false, ◌&&◌
+from std.Option use Option, some, none
+
+pub data Value : Type 0 where
+  bits : ℕ → Value
+  stack : ℕ → Value
+  mapped : ℕ → Value
+  caller_frame caller_link : Value
+
+abbrev pub modulus : ℕ
+modulus = 0x10000000000000000
+
+abbrev pub scalar : Value → Option ℕ
+scalar (bits n) = some n
+scalar _ = none
+
+abbrev pub wrap : ℕ → Value
+wrap n = bits (n % modulus)
+
+-- The addresses of the caller's frame and continuation are opaque.
+-- A displacement is a signed 64-bit quantity, relative to its own region.
+abbrev pub stack_limit : ℕ
+stack_limit = 0x100000
+
+abbrev pub plus : Value → ℕ → Option Value
+plus (bits n) m = some (wrap (n + m))
+plus (stack d) m =
+    let k = (d + modulus - m % modulus) % modulus in
+    only_if (leb k stack_limit) (stack k)
+plus (mapped p) m =
+    let k = (p + m) % modulus in
+    only_if (ltb k 0x100000000) (mapped k)
+plus _ _ = none
+
+abbrev pub offset : Value → ℕ → ℕ → Option Value
+offset a inc dec = plus a (inc + modulus - dec % modulus)
+
+-- A sparse map. Insertion is bounded by the depth of the address space;
+-- exhausting the budget or reading a missing address is never a value.
+pub data Bank (A : Type 0) : Type 0 where
+  empty : Bank A
+  node : Bank A → Option A → Bank A → Bank A
+
+mod _ {A : Type 0} where
+  abbrev pub get : Bank A → ℕ → Option A
+  get empty _ = none
+  get (node _ v _) zero = v
+  get (node l _ r) (suc k) = cond (eqb (k % 2) 0) (get l (k / 2)) (get r (k / 2))
+
+  abbrev pub left : Bank A → Bank A
+  left empty = empty
+  left (node l _ _) = l
+
+  abbrev pub right : Bank A → Bank A
+  right empty = empty
+  right (node _ _ r) = r
+
+  abbrev pub put : ℕ → Bank A → ℕ → A → Option (Bank A)
+  put zero _ _ _ = none
+  put (suc _) bank zero x = some (node (left bank) (some x) (right bank))
+  put (suc fuel) bank (suc k) x = elim (eqb (k % 2) 0) [
+    | true ↦ do
+      l ← put fuel (left bank) (k / 2) x
+      some (node l (get bank 0) (right bank))
+    | false ↦ do
+      r ← put fuel (right bank) (k / 2) x
+      some (node (left bank) (get bank 0) r)
+  ]
+
+-- A plain word carries a mask of its initialized bytes. Address tokens
+-- must be spilled and reloaded whole. A partial overwrite poisons the rest.
+pub data Cell : Type 0 where
+  plain : (payload mask : ℕ) → Cell
+  token : Value → Cell
+
+pub data Stack : Type 0 where
+  bottom : Stack
+  region : (depth : ℕ) → Bank Cell → Stack → Stack
+
+abbrev pub depth : Stack → ℕ
+depth bottom = 0
+depth (region d _ _) = d
+
+abbrev pub allocate : Stack → ℕ → Option Stack
+allocate mem n =
+    only_if (eqb (n % 16) 0 && ltb 0 n && leb (depth mem + n) stack_limit)
+      (region (depth mem + n) empty mem)
+
+abbrev pub release : Stack → ℕ → Option Stack
+release bottom d = only_if (eqb d 0) bottom
+release (region k v tail) d =
+    cond (eqb k d) (some (region k v tail)) (release tail d)
+
+abbrev pub cell_at : Stack → ℕ → Option Cell
+cell_at bottom _ = none
+cell_at (region _ cells tail) d =
+    cond (ltb (depth tail) d)
+      (get cells ((d - depth tail - 1) / 8)) (cell_at tail d)
+
+abbrev pub set_cell : Stack → ℕ → Cell → Option Stack
+set_cell bottom _ _ = none
+set_cell (region k cells tail) d value = elim (ltb (depth tail) d) [
+  | true ↦ do
+    changed ← put 18 cells ((d - depth tail - 1) / 8) value
+    some (region k changed tail)
+  | false ↦ do
+    changed ← set_cell tail d value
+    some (region k cells changed)
+]
+
+abbrev pub lane : ℕ → ℕ
+lane d = (8 - d % 8) % 8
+
+abbrev pub read_cell : Cell → ℕ → ℕ → Option Value
+read_cell (token x) w i = only_if (eqb w 8 && eqb i 0) x
+read_cell (plain payload mask) w i =
+    let needed = (2 ^ w - 1) * (2 ^ i) in
+    only_if (eqb (bit_and mask needed) needed) (bits (payload / 256 ^ i % (256 ^ w)))
+
+abbrev update_plain : ℕ → ℕ → ℕ → ℕ → ℕ → Cell
+update_plain n w i old mask =
+    let lo = 256 ^ i in
+    let hi = 256 ^ (i + w) in
+    plain (old % lo + n % (256 ^ w) * lo + old / hi * hi)
+      (bit_or mask ((2 ^ w - 1) * 2 ^ i))
+
+abbrev pub changed_cell : Value → ℕ → ℕ → Option Cell → Option Cell
+changed_cell (bits n) w i (some (plain payload mask)) = some (update_plain n w i payload mask)
+changed_cell (bits n) w i _ = some (update_plain n w i 0 0)
+changed_cell v w i _ = only_if (eqb w 8 && eqb i 0) (token v)
+
+abbrev pub read_part : Stack → ℕ → ℕ → Option Value
+read_part mem d w = do
+  cell ← cell_at mem d
+  read_cell cell w (lane d)
+
+abbrev pub write_part : Stack → ℕ → ℕ → Value → Option Stack
+write_part mem d w x = do
+  c ← changed_cell x w (lane d) (cell_at mem d)
+  set_cell mem d c
+
+abbrev file_bytes : Segment → ℕ → ℕ → ℕ
+file_bytes _ _ zero = 0
+file_bytes image off (suc n) = octet image.file off + 256 * file_bytes image (off + 1) n
+
+abbrev pub in_range : Stack → ℕ → ℕ → Bool
+in_range mem d w = leb d (depth mem) && leb w d && ltb 0 w && leb w 8
+
+abbrev pub read : Segment → Stack → Value → ℕ → Option Value
+read _ mem (stack d) w = do
+  _ ← only_if (in_range mem d w) tt
+  let first = 8 - lane d
+  elim (leb w first) [
+    | true ↦ read_part mem d w
+    | false ↦ do
+      lo ← read_part mem d first >>= scalar
+      hi ← read_part mem (d - first) (w - first) >>= scalar
+      some (bits (lo + 256 ^ first * hi))
+  ]
+read image _ (mapped p) w =
+    only_if (ltb 0 w && leb w 8 && leb (p + w) image.mapped) (bits (file_bytes image p w))
+read _ _ _ _ = none
+
+abbrev pub write : Stack → Value → ℕ → Value → Option Stack
+write mem (stack d) w x = do
+  _ ← only_if (in_range mem d w) tt
+  let first = 8 - lane d
+  elim (leb w first) [
+    | true ↦ write_part mem d w x
+    | false ↦ do
+      n ← scalar x
+      lower ← write_part mem d first (bits n)
+      write_part lower (d - first) (w - first) (bits (n / 256 ^ first))
+  ]
+write _ _ _ _ = none

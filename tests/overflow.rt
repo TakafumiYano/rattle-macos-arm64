@@ -1,0 +1,3 @@
+#![targets("aarch64-macos")]
+fn bump(n: u8) -> u8 { n + 1 }
+fn main() -> u8 { bump(255) }

@@ -1,0 +1,100 @@
+-- Translation validation for closed Darwin main() -> u8 programs.
+-- The producer of 'file' is arbitrary: a successful check of the actual
+-- image implies refinement, even if that producer or the linker is faulty.
+from Build.Execution use Executes, Trace, terminates_safely
+from Build.Image use Image
+from Build.Machine use State, result, returned
+from Build.Mir use Returns, entry, outcome, program, witness
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use traverse
+from RattleLanguage.Syntax use Static, u8
+from RattleLanguage.Value use int
+from RattleMachine.Machine use returned as source_return
+from RattleMachineTests.Run use Ending
+from RattleMachineTests.Script use no_scripts
+from RattleMini.Source use Source
+from RattleReference.Darwin use apple_arm64
+from native.Bool use eqb, ltb
+from std.Bool use Bool, true, false, false≢true, ◌&&◌
+from std.List use List, []
+from std.Option use Option, none, some
+from std.Path use refl, subst⁻¹, ◌≡◌
+
+-- 'Returns' is the upstream MayEnd predicate with the empty event trace.
+-- The trace here ranges over all executions of the actual decoded main.
+pub record Refines (p : Program) (main : Invocation) (file : Image) : Type 0 where
+  pub status : ℕ
+  pub byte : status < 256
+  pub source : Returns p main status
+  pub source_budget : ℕ
+  pub evaluated : outcome p main source_budget
+      ≡ some (source_return (int u8 (pos status)), [])
+  pub target : Executes file status
+  pub every_return : (run : Trace target.segment) (i n : ℕ)
+      → run.at i ≡ returned n → Returns p main n
+
+mod _ (p : Program) (main : Invocation) (file : Image) (mir_fuel arm_fuel : ℕ) where
+  abbrev compare : Option (Ending p (no_scripts p)) → State → Bool
+  compare (some (source_return (int u8 (pos x)), [])) (returned y) = eqb x y && ltb x 256
+  compare _ _ = false
+
+  abbrev pub validates : Bool
+  validates = compare (outcome p main mir_fuel) (result file arm_fuel)
+
+  by_cases : (a : Option (Ending p (no_scripts p))) (b : State)
+      → outcome p main mir_fuel ≡ a → result file arm_fuel ≡ b
+      → compare a b ≡ true → Refines p main file
+  by_cases (some (source_return (int u8 (pos x)), [])) (returned y) source target checked =
+      let same : y ≡ x = grind in
+      let src = witness p main mir_fuel x source in
+      let native = terminates_safely file arm_fuel x (rw same at target) in
+      record {
+        status = x;
+        byte = grind;
+        source = src;
+        source_budget = mir_fuel;
+        evaluated = source;
+        target = native;
+        every_return = λ run i n observed.
+            subst⁻¹ (Returns p main) (native.unique run i n observed) src;
+      }
+  by_cases _ _ _ _ checked = absurd (false≢true checked)
+
+  pub validation_sound : validates ≡ true → Refines p main file
+  validation_sound =
+      by_cases (outcome p main mir_fuel) (result file arm_fuel) refl refl
+
+-- A source is the reference MIR and the stage0 list of static IDs.
+-- A missing listed static is a refusal, even if main does not read it.
+pub record Compiled (src : Source) (ids : List ℕ) (file : Image) : Type 0 where
+  pub target : src.declarations.target ≡ apple_arm64
+  pub statics : List Static
+  pub exact : traverse src.statics ids ≡ some statics
+  pub correct : Refines (program src statics) (entry src) file
+
+mod _ (src : Source) (ids : List ℕ) (file : Image) (mir_fuel arm_fuel : ℕ) where
+  abbrev accepts_if : Option (List Static) → Bool
+  accepts_if none = false
+  accepts_if (some statics) =
+      validates (program src statics) (entry src) file mir_fuel arm_fuel
+
+  abbrev pub accepts : Bool
+  accepts = accepts_if (traverse src.statics ids)
+
+  with_statics : src.declarations.target ≡ apple_arm64
+      → (items : Option (List Static)) → traverse src.statics ids ≡ items
+      → accepts_if items ≡ true → Compiled src ids file
+  with_statics _ none _ h = absurd (false≢true h)
+  with_statics darwin (some items) found checked = record {
+    target = darwin;
+    statics = items;
+    exact = found;
+    correct = validation_sound (program src items) (entry src) file mir_fuel arm_fuel checked;
+  }
+
+  pub compiled_of_accepted :
+      src.declarations.target ≡ apple_arm64 → accepts ≡ true → Compiled src ids file
+  compiled_of_accepted h = with_statics h (traverse src.statics ids) refl

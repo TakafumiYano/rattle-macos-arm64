@@ -1,0 +1,100 @@
+-- Local proofs for the bit-counting instruction sequences.
+from Build.A64 use clz, reverse, addv, cnt, pop
+from Prim.Native.Nat use
+    log2, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLemmas.Bits use count_leading_zeros, count_low_ones, count_trailing_zeros
+from RattleLemmas.Proofs.Bits.Counting use
+    count_leading_zeros-zero, count_leading_zeros_size, count_leading_zeros_unique,
+    count_trailing_zeros_even, count_trailing_zeros_odd
+from RattleLemmas.Proofs.Numbers use odd_or_even
+from native.Bits use log2_self-le, lt-log2_self, two-pow-le-two-pow
+from native.Bool use eqb
+from native.Nat use div-div-eq-div-mul, pow-suc, pow-succ', suc-add, add-zero, zero-add, mod-eq_of_lt
+from std.Bool use false
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The highest set bit determines the leading zero count.
+pub leading : (width n : ℕ) → n < 2 ^ width → clz width n ≡ count_leading_zeros width n
+leading width zero _ = sym (count_leading_zeros-zero width)
+leading width (suc k) fits =
+    let n = suc k in
+    let above = log2_self-le n omega in
+    let place : log2 n < width =
+      let cases : (log2 n < width) ⊎ (width ≤ log2 n) = omega in
+      elim cases [
+        | inl ok ↦ ok
+        | inr neg ↦ absurd (omega only (fits, above, two-pow-le-two-pow width (log2 n) neg))
+      ] in
+    let nonzero : eqb n 0 ≡ false = grind in
+    rw nonzero (count_leading_zeros_unique width n (width - 1 - log2 n)
+        (suc (log2 n)) omega (lt-log2_self n) (omega (pow-suc 2 (log2 n))))
+
+pub reversed_fits : (width n : ℕ) → reverse width n < 2 ^ width
+reversed_fits zero _ = omega
+reversed_fits (suc w) n =
+    let small = reversed_fits w (n / 2) in
+    elim (odd_or_even n) [
+      | inl odd ↦ rw odd (omega (pow-suc 2 w))
+      | inr even ↦ rw even (omega (pow-suc 2 w))
+    ]
+
+empty : (n : ℕ) → count_leading_zeros 0 0 ≡ count_trailing_zeros 0 n
+unfolding count_leading_zeros count_trailing_zeros
+empty _ = refl
+
+-- The two branches use the bit shifted out by RBIT. A set bit occupies
+-- the top place. With a zero bit the same value is viewed one bit wider.
+reversed_leading : (width n : ℕ)
+    → count_leading_zeros width (reverse width n) ≡ count_trailing_zeros width n
+reversed_leading zero n = empty n
+reversed_leading (suc w) n =
+    let low = reverse w (n / 2) in
+    let fits = reversed_fits w (n / 2) in
+    elim (odd_or_even n) [
+      | inl odd ↦
+        let top = count_leading_zeros_unique (suc w) (low + 2 ^ w) 0 (suc w)
+          omega (omega (pow-suc 2 w)) (omega (pow-suc 2 w)) in
+        rw (count_trailing_zeros_odd w n odd, odd) (sym top)
+      | inr even ↦
+        let (size, total, below, above) = count_leading_zeros_size w low fits in
+        let larger = count_leading_zeros_unique (suc w) low
+            (suc (count_leading_zeros w low)) size (omega only total) below above in
+        rw (count_trailing_zeros_even w n even, even, add-zero low)
+          (sym larger ∙ ap suc (reversed_leading w (n / 2)))
+    ]
+
+pub trailing : (width n : ℕ) → clz width (reverse width n) ≡ count_trailing_zeros width n
+trailing w n = leading w (reverse w n) (reversed_fits w n) ∙ reversed_leading w n
+
+-- CNT packs eight per-byte counts. ADDV must recover their exact sum,
+-- even at the largest possible input, before truncating it to one byte.
+pop_small : (width n : ℕ) → pop width n ≤ width
+pop_small zero _ = omega
+pop_small (suc w) n = omega (pop_small w (n / 2))
+
+pop_correct : (width n : ℕ) → pop width n ≡ count_low_ones width n
+unfolding count_low_ones
+pop_correct zero _ = refl
+pop_correct (suc w) n = ap (λ x. n % 2 + x) (pop_correct w (n / 2))
+
+split : (k w n : ℕ) → pop (k + w) n ≡ pop k n + pop w (n / 2 ^ k)
+split zero w n = rw (zero-add w, zero-add, native.Nat.div-one)
+split (suc k) w n =
+    let half : n / 2 ^ suc k ≡ n / 2 / 2 ^ k =
+      ap (λ d. n / d) (pow-succ' 2 k) ∙ sym (div-div-eq-div-mul n 2 (2 ^ k)) in
+    rw (suc-add k w, half) (omega only (split k w (n / 2)))
+
+lanes_sum : (lanes n : ℕ) → addv lanes (cnt lanes n) ≡ pop (8 * lanes) n
+lanes_sum zero _ = refl
+lanes_sum (suc k) n =
+    let bound = pop_small 8 n in
+    let lo : cnt (suc k) n % 256 ≡ pop 8 n = omega only bound in
+    let hi : cnt (suc k) n / 256 ≡ cnt k (n / 256) = omega only bound in
+    let len : 8 * suc k ≡ 8 + 8 * k = omega in
+    rw (lo, hi, len, lanes_sum k (n / 256)) (sym (split 8 (8 * k) n))
+
+pub ones : (n : ℕ) → addv 8 (cnt 8 n) % 256 % 256 ≡ count_low_ones 64 n
+ones n =
+    let inside : pop 64 n < 256 = omega only (pop_small 64 n) in
+    rw (lanes_sum 8 n, mod-eq_of_lt inside, mod-eq_of_lt inside) (pop_correct 64 n)

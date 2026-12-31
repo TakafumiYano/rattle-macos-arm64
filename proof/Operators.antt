@@ -1,0 +1,165 @@
+-- Local correctness of Writer.word for any two 64-bit operands. The
+-- hypotheses speak about machine words fetched at consecutive addresses.
+-- The conclusion uses the same step relation as whole-image validation.
+from Build.A64 use Cpu, rg, set
+from Build.Image use Segment, instruction
+from Build.Machine use State, on_word, fault, live, steps, tick
+from Build.Storage use Value, Stack, bits, modulus
+from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌%◌, ◌-◌, ◌/◌, ◌*◌, ◌<◌
+from Rattle.assembler.specs.Machine use signed_shr
+from RattleMini.Words use
+    Binary, add, subtract, multiply, multiply_high, divide, remainder, and, or, xor,
+    shift_left, shift_right, shift_right_signed, is_equal, is_below, is_less
+from RattleMiniProof.Machine.Meaning use apply, CanApply
+from native.Bool use eqb
+from native.Nat use div-add-mod', mod-eq_of_lt
+from std.Bool use false, cond, not
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ap, ◌∙◌, ◌≡◌
+
+abbrev pub code : Binary → List ℕ
+code add = [ 0x8b0a0129 ]
+code subtract = [ 0xcb0a0129 ]
+code multiply = [ 0x9b0a7d29 ]
+code multiply_high = [ 0x9bca7d29 ]
+code and = [ 0x8a0a0129 ]
+code or = [ 0xaa0a0129 ]
+code xor = [ 0xca0a0129 ]
+code shift_left = [ 0x9aca2129 ]
+code shift_right = [ 0x9aca2529 ]
+code shift_right_signed = [ 0x9aca2929 ]
+code is_equal = [ 0xeb0a013f, 0x9a9f17e9 ]
+code is_below = [ 0xeb0a013f, 0x9a9f27e9 ]
+code is_less = [ 0xeb0a013f, 0x9a9fa7e9 ]
+code divide = [ 0xb500004a, 0xd4200420, 0x9aca0929 ]
+code remainder = [ 0xb500004a, 0xd4200420, 0x9aca092b, 0x9b0aa569 ]
+
+abbrev pub placed : Segment → ℕ → List ℕ → Type 0
+placed _ _ [] = Unit
+placed img pc (w ∷ ws) = (instruction img pc ≡ some w) × placed img (pc + 4) ws
+
+abbrev pub count : Binary → ℕ
+count is_equal = 2
+count is_below = 2
+count is_less = 2
+count divide = 2
+count remainder = 3
+count _ = 1
+
+abbrev pub end_pc : ℕ → Binary → ℕ
+end_pc pc is_equal = pc + 4 + 4
+end_pc pc is_below = pc + 4 + 4
+end_pc pc is_less = pc + 4 + 4
+end_pc pc divide = pc + 4 + 4 + 4
+end_pc pc remainder = pc + 4 + 4 + 4 + 4
+end_pc pc _ = pc + 4
+
+abbrev pub write : Cpu → ℕ → ℕ → Cpu
+write s i n = elim (set s i (bits n)) [ some t ↦ t | none ↦ s ]
+
+abbrev pub operands : Cpu → ℕ → ℕ → Cpu
+operands s a b = write (write s 9 a) 10 b
+
+abbrev pub View : Type 0
+View = ℕ × Option Value × Option Value × Stack × Value × Value
+
+abbrev pub inspect : State → Option View
+inspect (live s) = some (s.pc, rg s 9, rg s 10, s.mem, s.fp, s.link)
+inspect _ = none
+
+abbrev pub expected : Cpu → ℕ → ℕ → ℕ → Option View
+expected s pc a b = some (pc, some (bits a), some (bits b), s.mem, s.fp, s.link)
+
+mod _ (img : Segment) where
+  pub fetched : (s : Cpu) (word n : ℕ) → instruction img s.pc ≡ some word
+      → steps img (suc n) (live s) ≡ steps img n (on_word img s (some word))
+  fetched s word n h = ap (λ w. steps img n (on_word img s w)) h
+
+  -- CBNZ skips precisely one trap instruction if the divisor is positive.
+  guarded : (s : Cpu) (a b : ℕ) → s.pc < 0x100000000 → 0 < b
+      → instruction img s.pc ≡ some 0xb500004a
+      → tick img (operands s a b) ≡ live (record (operands s a b) { pc = s.pc + 4 + 4 })
+  guarded s a b small positive h =
+      let nz : eqb b 0 ≡ false = grind in
+      let target : cond (not (eqb b 0)) ((s.pc + 8) % modulus) (s.pc + 4) ≡ s.pc + 4 + 4 =
+          ap (λ x. cond (not x) ((s.pc + 8) % modulus) (s.pc + 4)) nz ∙ omega only small in
+      fetched (operands s a b) 0xb500004a 0 h
+        ∙ ap (λ pc. live (record (operands s a b) { pc = pc })) target
+
+  quotient : (a b : ℕ) → 0 < b → cond (eqb b 0) 0 (a / b) ≡ a / b
+  quotient a b positive =
+      let nz : eqb b 0 ≡ false = grind in ap (λ e. cond e 0 (a / b)) nz
+
+  -- MSUB computes the remainder modulo 2^64. The product cannot exceed a.
+  residue : (a b : ℕ) → a < modulus → 0 < b
+      → (a + modulus - cond (eqb b 0) 0 (a / b) * b % modulus) % modulus ≡ a % b
+  residue a b fits positive =
+      let div = div-add-mod' a b in
+      let small : a / b * b < modulus = omega only (fits, div) in
+      ap (λ q. (a + modulus - q * b % modulus) % modulus) (quotient a b positive)
+        ∙ omega only (fits, div, mod-eq_of_lt small)
+
+  -- The instruction count excludes the skipped BRK, the final PC includes
+  -- it. In addition to the result, SP, memory, FP, LR and x10 are checked.
+  pub correct : (s : Cpu) (op : Binary) (a b : ℕ)
+      → s.pc < 0x100000000 → a < modulus → b < modulus → CanApply op b
+      → placed img s.pc (code op)
+      → inspect (steps img (count op) (live (operands s a b)))
+        ≡ expected s (end_pc s.pc op) (apply op a b) b
+  unfolding signed_shr
+  correct s add a b _ _ _ _ h =
+      ap inspect (fetched (operands s a b) 0x8b0a0129 0 h.0)
+  correct s subtract a b _ _ _ _ h =
+      ap inspect (fetched (operands s a b) 0xcb0a0129 0 h.0)
+  correct s multiply a b _ _ _ _ h =
+      ap inspect (fetched (operands s a b) 0x9b0a7d29 0 h.0)
+  correct s multiply_high a b _ _ _ _ h =
+      ap inspect (fetched (operands s a b) 0x9bca7d29 0 h.0)
+  correct s and a b _ _ _ _ h =
+      ap inspect (fetched (operands s a b) 0x8a0a0129 0 h.0)
+  correct s or a b _ _ _ _ h =
+      ap inspect (fetched (operands s a b) 0xaa0a0129 0 h.0)
+  correct s xor a b _ _ _ _ h =
+      ap inspect (fetched (operands s a b) 0xca0a0129 0 h.0)
+  correct s shift_left a b _ _ _ _ h =
+      ap inspect (fetched (operands s a b) 0x9aca2129 0 h.0)
+  correct s shift_right a b _ _ _ _ h =
+      ap inspect (fetched (operands s a b) 0x9aca2529 0 h.0)
+  correct s shift_right_signed a b _ _ _ _ h =
+      ap inspect (fetched (operands s a b) 0x9aca2929 0 h.0)
+  correct s is_equal a b _ _ _ _ h =
+      ap inspect (fetched (operands s a b) 0xeb0a013f 1 h.0
+        ∙ fetched (record (operands s a b) { pc = s.pc + 4; flags = some (bits a, bits b) })
+            0x9a9f17e9 0 h.1.0)
+  correct s is_below a b _ _ _ _ h =
+      ap inspect (fetched (operands s a b) 0xeb0a013f 1 h.0
+        ∙ fetched (record (operands s a b) { pc = s.pc + 4; flags = some (bits a, bits b) })
+            0x9a9f27e9 0 h.1.0)
+  correct s is_less a b _ _ _ _ h =
+      ap inspect (fetched (operands s a b) 0xeb0a013f 1 h.0
+        ∙ fetched (record (operands s a b) { pc = s.pc + 4; flags = some (bits a, bits b) })
+            0x9a9fa7e9 0 h.1.0)
+  correct s divide a b small _ _ positive h =
+      let ready = record (operands s a b) { pc = s.pc + 4 + 4 } in
+      ap inspect (ap (steps img 1) (guarded s a b small positive h.0)
+        ∙ fetched ready 0x9aca0929 0 h.1.1.0)
+        ∙ ap (λ q. expected s (end_pc s.pc divide) q b) (quotient a b positive)
+  correct s remainder a b small fits _ positive h =
+      let ready = record (operands s a b) { pc = s.pc + 4 + 4 } in
+      let q = cond (eqb b 0) 0 (a / b) in
+      let temp = write (record ready { pc = ready.pc + 4 }) 11 q in
+      ap inspect (ap (steps img 2) (guarded s a b small positive h.0)
+        ∙ fetched ready 0x9aca092b 1 h.1.1.0
+        ∙ fetched temp 0x9b0aa569 0 h.1.1.1.0)
+        ∙ ap (λ r. expected s (end_pc s.pc remainder) r b) (residue a b fits positive)
+
+
+  -- Neither checked template silently uses the architectural UDIV-by-zero
+  -- result. If x10 is zero the machine reaches BRK and the decoder faults.
+  pub zero_divisor : (s : Cpu) (a : ℕ)
+      → placed img s.pc [ 0xb500004a, 0xd4200420 ]
+      → steps img 2 (live (operands s a 0)) ≡ fault
+  zero_divisor s a h =
+      fetched (operands s a 0) 0xb500004a 1 h.0
+        ∙ fetched (record (operands s a 0) { pc = s.pc + 4 }) 0xd4200420 0 h.1.0

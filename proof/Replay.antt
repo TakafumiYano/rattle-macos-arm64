@@ -1,0 +1,43 @@
+-- At each live point of any accepted run, four actual file bytes suffice
+-- to reconstruct the machine's next step. There is no alternate transition
+-- on missing, truncated, unsupported or trapping instructions.
+from Build.A64 use Cpu
+from Build.Bytes use unpack
+from Build.Execution use Executes, Trace, advance
+from Build.File use Fetched, file_fetch, word
+from Build.Image use Image, Segment, instruction, load
+from Build.Machine use State, decode_step, fault, finish, live, on_word
+from Prim.Native.Nat use ℕ, suc
+from std.List use List
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub record FileStep (seg : Segment) (raw : List ℕ) (s : Cpu) (next : State) : Type 0 where
+  pub bytes : Fetched seg raw s.pc (word raw s.pc)
+  pub decoded : decode_step seg s (word raw s.pc) ≡ some next
+
+finished : (attempt : Option State) (next : State)
+    → next ≢ fault → next ≡ finish attempt → attempt ≡ some next
+finished none next safe e = absurd (safe e)
+finished (some _) _ _ e = ap some (sym e)
+
+mod _ (image : Image) (raw : List ℕ) (exact : unpack image ≡ raw) where
+  mod _ (seg : Segment) (found : load image ≡ some seg)
+      (s : Cpu) (next : State) (safe : next ≢ fault) where
+    fetched : (attempt : Option ℕ) → instruction seg s.pc ≡ attempt
+        → next ≡ on_word seg s attempt → FileStep seg raw s next
+    fetched none _ e = absurd (safe e)
+    fetched (some w) h e =
+        let hit = file_fetch image raw seg s.pc w exact found h in
+        record {
+          bytes = subst (Fetched seg raw s.pc) hit.literal hit;
+          decoded = sym (ap (decode_step seg s) hit.literal)
+            ∙ finished (decode_step seg s w) next safe e;
+        }
+
+  pub step_from_file : (code : ℕ) (run : Executes image code) (t : Trace run.segment)
+      (i : ℕ) (s : Cpu) → t.at i ≡ live s → FileStep run.segment raw s (t.at (suc i))
+  step_from_file code run t i s at_i =
+      fetched run.segment run.loaded s (t.at (suc i)) (run.safe t (suc i))
+        (instruction run.segment s.pc) refl (t.follows i ∙ ap (advance run.segment) at_i)

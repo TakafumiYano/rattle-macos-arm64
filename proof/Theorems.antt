@@ -1,0 +1,21 @@
+-- Public entry points. Checking this module requires every proof below,
+-- including the general instruction lemmas independent of a particular file.
+pub from Build.Reference use
+    bare, Preserves, PreservesIn, compile_bytes, compile_in, source_to_image, source_in_library
+pub from Build.Compiler use compiler_correct
+pub from Build.Refinement use validation_sound
+pub from Build.Execution use terminates_safely
+pub from Build.Observation use SameStatus, same_status
+pub from Build.Operators use correct as binary_correct, zero_divisor
+pub from Build.Unary use correct as unary_correct
+pub from Build.Bytes use little_endian, fetch_sound
+pub from Build.Bank use write_key, register, stack_cell
+pub from Build.Frame use enter, leave, resume, return_byte
+pub from Build.Stable use runner_consistent, same_byte
+pub from Build.Independence use consistent, independent
+pub from Build.File use byte_at, raw_word, loaded, file_fetch
+pub from Build.Replay use step_from_file
+pub from Build.Publication use Published, publish, source_to_file
+pub from Build.Arguments use
+    layout, spill, argument, store_argument, saved_argument, deeper, load_argument
+pub from Build.Control use direct, nonzero, conditional, if_true, if_false

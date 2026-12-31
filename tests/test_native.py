@@ -14,9 +14,9 @@ from emit import apple_check, direct
 from ir import BuildError, parse, require
 
 
-def run_build(source, dest, expect=None, reject=None, no_ack=False):
+def run_build(source, dest, expect=None, reject=None, unchecked=False):
     args = [ROOT / "rtmac", "build", "--freestanding", source, "-o", dest]
-    if not no_ack:
+    if unchecked:
         args.append("--unproved")
     if expect is not None:
         args += ["--check-exit", str(expect)]
@@ -28,6 +28,15 @@ def run_build(source, dest, expect=None, reject=None, no_ack=False):
     require(p.returncode == 0, f"build failed: {p.stdout[-500:]} {p.stderr[-500:]}")
     require(apple_check(dest)["cpu"] == "arm64", "wrong output CPU")
     direct(dest, expect, 1)
+    report = json.loads(Path(str(dest) + ".json").read_text())
+    if unchecked:
+        require("proof" not in report and not Path(str(dest) + ".proof.antt").exists(),
+                "unchecked output must not have proof evidence")
+    else:
+        require(report["proof"]["exit_status"] == expect and
+                report["proof"]["statement"] == "Preserves input image" and
+                report["proof"]["publication"] == "Build.Certificate.published", "missing proof")
+        require(Path(str(dest) + ".proof.antt").is_file(), "missing AnTT certificate")
 
 
 def compiler_checks():
@@ -53,16 +62,21 @@ def compiler_checks():
         failed = out / "refused"
         run_build(ROOT / "tests/rejected.rt", failed, reject="cannot lower MIR")
         require(not failed.exists(), "unsupported program generated an executable")
-        run_build(src, failed, no_ack=True, reject="--unproved")
+        # The unchecked machine operation wraps 255 + 1. The reference
+        # runner has no normal return for this addition.
+        run_build(ROOT / "tests/overflow.rt", failed, expect=0, reject="proof rejected")
+        require(not list(out.glob("refused*")), "proof failure left a build artifact")
+        run_build(src, out / "legacy", expect=42, unchecked=True)
+        run_build(src, dest, unchecked=True, reject="stale certificate")
         altered.write_text(src.read_text().replace("aarch64-macos", "x86_64-linux"))
         run_build(altered, failed, reject="aarch64-macos")
         require(not failed.exists(), "invalid source generated an executable")
-        trio = [dest, out / "answer.s", out / "answer.json"]
-        good = [f.read_bytes() for f in trio]
-        run_build(src, dest, expect=41, reject="expected silent status 41")
-        require([f.read_bytes() for f in trio] == good, "bad self-test replaced a working artifact")
+        artifacts = [dest, out / "answer.s", out / "answer.json", out / "answer.proof.antt"]
+        good = [f.read_bytes() for f in artifacts]
+        run_build(src, dest, expect=41, reject="proof rejected")
+        require([f.read_bytes() for f in artifacts] == good, "bad self-test replaced a working artifact")
         return {"sample": 42, "changed": 51, "diff": diff[0], "abi": 117,
-                "float_refused": True, "bad_target_refused": True, "no_ack_refused": True,
+                "float_refused": True, "overflow_refused": True, "bad_target_refused": True, "no_stale_proof": True,
                 "failed_test_preserved_binary": True}
 
 

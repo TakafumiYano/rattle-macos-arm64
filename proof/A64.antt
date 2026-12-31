@@ -1,0 +1,199 @@
+-- Semantics for the integer and SIMD instructions emitted by rtmac.
+-- General registers 0..15 are scratch. x29/x30 are separate. No rule can
+-- modify x18 or x19..x28. Unknown incoming scratch values cannot be read.
+from Build.Image use Segment
+from Build.Storage use
+    Value, Bank, Stack, empty, bottom, bits, mapped, stack, caller_frame, caller_link, wrap,
+    modulus, plus, scalar, depth, get, put
+from Prim.Native.Nat use
+    bit_and, bit_or, bit_xor, log2, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from RattleLanguage.Options use only_if, ◌>>=◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌
+from std.Option use Option, some, none
+
+pub record Cpu : Type 0 where
+  pub pc : ℕ
+  pub regs : Bank Value
+  pub fp : Value
+  pub link : Value
+  pub mem : Stack
+  pub flags : Option (Value × Value)
+  pub vector : Option ℕ
+
+abbrev pub initial : Segment → Cpu
+initial s = record {
+  pc = s.entry;
+  regs = empty;
+  fp = caller_frame;
+  link = caller_link;
+  mem = bottom;
+  flags = none;
+  vector = none;
+}
+
+abbrev pub rg : Cpu → ℕ → Option Value
+rg s i = cond (eqb i 31) (some (bits 0))
+    (cond (eqb i 29) (some s.fp) (cond (eqb i 30) (some s.link) (get s.regs i)))
+
+abbrev pub base : Cpu → ℕ → Option Value
+base s i = cond (eqb i 31) (some (stack (depth s.mem))) (rg s i)
+
+abbrev pub set : Cpu → ℕ → Value → Option Cpu
+set s i v = do
+  _ ← only_if (ltb i 16) tt
+  bank ← put 5 s.regs i v
+  some (record s { regs = bank })
+
+abbrev pub field : ℕ → ℕ → ℕ → ℕ
+field word low count = word / 2 ^ low % (2 ^ count)
+
+abbrev pub rd : ℕ → ℕ
+rd i = i % 32
+
+abbrev pub rn : ℕ → ℕ
+rn i = field i 5 5
+
+abbrev pub rm : ℕ → ℕ
+rm i = field i 16 5
+
+abbrev pub sign_extend : ℕ → ℕ → ℕ
+sign_extend width n =
+    cond (ltb n (2 ^ (width - 1))) n (n + (modulus - 2 ^ width))
+
+abbrev pub wide : Cpu → ℕ → Bool → Option Cpu
+wide s i keep = do
+  let lo = 2 ^ (16 * field i 21 2)
+  let hi = lo * 65536
+  old ← cond keep (rg s (rd i) >>= scalar) (some 0)
+  set s (rd i) (bits (old % lo + field i 5 16 * lo + old / hi * hi))
+
+abbrev pub extend : Cpu → ℕ → Bool → Option Cpu
+extend s i signed = do
+  x ← rg s (rn i) >>= scalar
+  let width = 1 + field i 10 6
+  let y = x % 2 ^ width
+  set s (rd i) (bits (cond signed (sign_extend width y) y))
+
+abbrev pub shift_signed : ℕ → ℕ → ℕ
+shift_signed x k =
+    let mask = modulus - 1 in
+    let divisor = 2 ^ (k % 64) in
+    cond (leb (2 ^ 63) x) (mask - (mask - x) / divisor) (x / divisor)
+
+abbrev pub bool_word : Bool → Value
+bool_word flag = bits (cond flag 1 0)
+
+-- For CMP the flag predicates are computed directly from both operands.
+-- The signed order on 64-bit words is the unsigned order after flipping bit 63.
+abbrev pub equal : Value → Value → Option Bool
+equal (bits x) (bits y) = some (eqb x y)
+equal (stack x) (stack y) = some (eqb x y)
+equal (mapped x) (mapped y) = some (eqb x y)
+equal (stack _) (bits y) = only_if (eqb y 0) false
+equal (bits x) (stack _) = only_if (eqb x 0) false
+equal (mapped _) (bits y) = only_if (eqb y 0) false
+equal (bits x) (mapped _) = only_if (eqb x 0) false
+equal _ _ = none
+
+abbrev pub less : Bool → Value → Value → Option Bool
+less false (bits a) (bits b) = some (ltb a b)
+less true (bits a) (bits b) =
+    some (ltb ((a + 2 ^ 63) % modulus) ((b + 2 ^ 63) % modulus))
+less false (stack x) (stack y) = some (ltb y x)
+less false (mapped x) (mapped y) = some (ltb x y)
+less _ _ _ = none
+
+abbrev pub condition : Cpu → ℕ → Option Bool
+condition s code = do
+  pair ← s.flags
+  cond (eqb code 0) (equal pair.0 pair.1)
+    (cond (eqb code 1) (equal pair.0 pair.1 >>= λ e. some (not e))
+    (cond (eqb code 3) (less false pair.0 pair.1)
+    (cond (eqb code 11) (less true pair.0 pair.1)
+    (cond (eqb code 12) (less true pair.1 pair.0) none))))
+
+abbrev pub add : Value → Value → Option Value
+add a (bits n) = plus a n
+add (bits n) p = plus p n
+add _ _ = none
+
+abbrev pub sub : Value → Value → Option Value
+sub a (bits n) = plus a ((modulus - n) % modulus)
+sub (stack a) (stack b) = some (wrap (b + modulus - a))
+sub (mapped a) (mapped b) = some (wrap (a + modulus - b))
+sub _ _ = none
+
+abbrev alu : ℕ → ℕ → ℕ → Option ℕ
+alu op a b = elim (eqb op 0x8a000000) [
+  | true ↦ some (bit_and a b)
+  | false ↦ cond (eqb op 0xaa000000) (some (bit_or a b))
+      (cond (eqb op 0xca000000) (some (bit_xor a b))
+      (cond (eqb op 0x9b007c00) (some (a * b % modulus))
+      (cond (eqb op 0x9bc07c00) (some (a * b / modulus))
+      (cond (eqb op 0x9ac00800) (some (cond (eqb b 0) 0 (a / b)))
+      (cond (eqb op 0x9ac02000) (some (a * (2 ^ (b % 64)) % modulus))
+      (cond (eqb op 0x9ac02400) (some (a / (2 ^ (b % 64))))
+      (cond (eqb op 0x9ac02800) (some (shift_signed a b)) none)))))))
+]
+
+abbrev pub binary : Cpu → ℕ → Option Cpu
+binary s i = do
+  let op = bit_and i 0xffe0fc00
+  a ← rg s (rn i)
+  b ← rg s (rm i)
+  elim (eqb op 0xeb000000 && eqb (rd i) 31) [
+    | true ↦ some (record s { flags = some (a, b) })
+    | false ↦ do
+      result ← cond (eqb op 0x8b000000) (add a b)
+        (cond (eqb op 0xcb000000) (sub a b)
+        (cond (eqb op 0xaa000000 && eqb (rn i) 31) (some b)
+          (scalar a >>= λ x. scalar b >>= λ y. alu op x y >>= λ z. some (bits z))))
+      set s (rd i) result
+  ]
+
+abbrev pub msub : Cpu → ℕ → Option Cpu
+msub s i = do
+  a ← rg s (rn i) >>= scalar
+  b ← rg s (rm i) >>= scalar
+  c ← rg s (field i 10 5) >>= scalar
+  set s (rd i) (wrap (c + modulus - a * b % modulus))
+
+-- RBIT moves successive low bits to the high end of the result.
+abbrev pub reverse : ℕ → ℕ → ℕ
+reverse zero _ = 0
+reverse (suc width) n = reverse width (n / 2) + cond (eqb (n % 2) 1) (2 ^ width) 0
+
+abbrev pub clz : ℕ → ℕ → ℕ
+clz width n = cond (eqb n 0) width (width - 1 - log2 n)
+
+abbrev pub pop : ℕ → ℕ → ℕ
+pop zero _ = 0
+pop (suc width) n = n % 2 + pop width (n / 2)
+
+abbrev pub cnt : ℕ → ℕ → ℕ
+cnt zero _ = 0
+cnt (suc lanes) n = pop 8 n + 256 * cnt lanes (n / 256)
+
+abbrev pub addv : ℕ → ℕ → ℕ
+addv zero _ = 0
+addv (suc lanes) n = n % 256 + addv lanes (n / 256)
+
+
+abbrev pub unary : Cpu → ℕ → Bool → Option Cpu
+unary s i rev = do
+  n ← rg s (rn i) >>= scalar
+  set s (rd i) (bits (cond rev (reverse 64 n) (clz 64 n)))
+
+-- Only the low eight byte lanes of v0 participate in the reduction.
+abbrev pub lanes : Cpu → ℕ → Option Cpu
+lanes s i = elim (eqb i 0x9e670120) [
+  | true ↦ do
+    x ← rg s 9 >>= scalar
+    some (record s { vector = some x })
+  | false ↦ do
+    n ← s.vector
+    cond (eqb i 0x0e205800) (some (record s { vector = some (cnt 8 n) }))
+      (cond (eqb i 0x0e31b800) (some (record s { vector = some (addv 8 n % 256) }))
+        (cond (eqb i 0x0e013c09) (set s 9 (bits (n % 256))) none))
+]

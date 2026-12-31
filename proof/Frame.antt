@@ -1,0 +1,146 @@
+-- The save area used by STP/LDP. A caller can have an arbitrary stack,
+-- including earlier frame records. The return address is an opaque token.
+from Build.A64 use Cpu, rg
+from Build.Execution use next_step
+from Build.Access use push, pop
+from Build.Image use Segment
+from Build.Machine use live, steps, returned
+from Build.Operators use placed
+from Build.Storage use
+    Bank, Cell, Stack, Value, bits, bottom, caller_frame, caller_link, changed_cell,
+    depth, empty, get, in_range, lane, mapped, node, put, read, region, release, stack,
+    stack_limit, token, write, modulus
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use leb, ltb
+from std.Bool use true, false
+from std.List use [], ◌∷◌
+from std.Option use some, none
+from std.Path use refl, ◌≡◌
+
+abbrev pub Opaque : Value → Type 0
+Opaque (bits _) = ⊥
+Opaque _ = Unit
+
+tokenized : (v : Value) → Opaque v → changed_cell v 8 0 none ≡ some (token v)
+tokenized (bits _) never = absurd never
+tokenized (stack _) _ = refl
+tokenized (mapped _) _ = refl
+tokenized caller_frame _ = refl
+tokenized caller_link _ = refl
+
+mod _ (m : Stack) (cells : Bank Cell) (d i : ℕ) (v : Value)
+    (lo : depth m < d) (hi : d ≤ depth m + 16) (aligned : d % 8 ≡ 0)
+    (address : (d - depth m - 1) / 8 ≡ i) where
+  save : (after : Bank Cell) → Opaque v → get cells i ≡ none
+      → put 18 cells i (token v) ≡ some after
+      → write (region (depth m + 16) cells m) (stack d) 8 v
+          ≡ some (region (depth m + 16) after m)
+  save after pointer unused stored =
+      let valid : in_range (region (depth m + 16) cells m) d 8 ≡ true = grind in
+      let start : lane d ≡ 0 = omega in
+      let here : ltb (depth m) d ≡ true = grind in
+      rw (valid, start, here, address, unused, tokenized v pointer, stored)
+
+  restore : (img : Segment) → get cells i ≡ some (token v)
+      → read img (region (depth m + 16) cells m) (stack d) 8 ≡ some v
+  restore img saved =
+      let valid : in_range (region (depth m + 16) cells m) d 8 ≡ true = grind in
+      let start : lane d ≡ 0 = omega in
+      let here : ltb (depth m) d ≡ true = grind in
+      rw (valid, start, here, address, saved)
+
+abbrev first : Value → Bank Cell
+first fp = node (node empty (some (token fp)) empty) none empty
+
+abbrev both : Value → Value → Bank Cell
+both fp lr = node (node empty (some (token fp)) empty) (some (token lr)) empty
+
+abbrev pub saved : Cpu → Stack
+saved s = region (depth s.mem + 16) (both s.fp s.link) s.mem
+
+release_whole : (m : Stack) → release m (depth m) ≡ some m
+release_whole bottom = refl
+release_whole (region d v m) =
+    let same : native.Bool.eqb d d ≡ true = grind in rw same
+
+mod _ (img : Segment) (s : Cpu) where
+  pub save_frame : depth s.mem % 16 ≡ 0 → depth s.mem + 16 ≤ stack_limit
+      → Opaque s.fp → Opaque s.link
+      → push img s true true ≡ some (record s { mem = saved s })
+  save_frame alignment room frame link =
+      let fits : leb (depth s.mem + 16) stack_limit ≡ true = grind in
+      let one = save s.mem empty (depth s.mem + 16) 1 s.fp omega omega omega omega
+          (first s.fp) frame refl refl in
+      let two = save s.mem (first s.fp) (depth s.mem + 16 - 8) 0 s.link
+          omega omega omega omega (both s.fp s.link) link refl refl in
+      rw (fits, one, two)
+
+  pub restore_frame : (t : Cpu) → depth s.mem % 16 ≡ 0
+      → pop img (record t { mem = saved s }) true true
+        ≡ some (record t { mem = s.mem; fp = s.fp; link = s.link })
+  restore_frame t alignment =
+      let d = depth s.mem + 16 in
+      let cells = both s.fp s.link in
+      let one = restore s.mem cells d 1 s.fp omega omega omega omega img refl in
+      let two = restore s.mem cells (d - 8) 0 s.link omega omega omega omega img refl in
+      let whole : release (saved s) (d - 16) ≡ some s.mem =
+        let different : native.Bool.eqb d (d - 16) ≡ false = grind in
+        let previous : d - 16 ≡ depth s.mem = omega in
+        rw (different, previous) (release_whole s.mem) in
+      let enough : leb 16 d ≡ true = grind in
+      rw (enough, whole, one, two)
+
+mod _ (img : Segment) (s : Cpu) where
+  -- These are the exact first two instructions of each generated function.
+  pub enter : depth s.mem % 16 ≡ 0 → depth s.mem + 16 ≤ stack_limit
+      → Opaque s.fp → Opaque s.link
+      → placed img s.pc [ 0xa9bf7bfd, 0x910003fd ]
+      → steps img 2 (live s) ≡ live (record s {
+          pc = s.pc + 4 + 4; mem = saved s; fp = stack (depth s.mem + 16);
+        })
+  enter alignment room frame link at_entry =
+      let start = record s { pc = s.pc + 4 } in
+      let stp = save_frame img start alignment room frame link in
+      let d = depth s.mem + 16 in
+      let unchanged : (d + modulus - 0 % modulus) % modulus ≡ d = omega in
+      let inside : leb d stack_limit ≡ true = grind in
+      rw (at_entry.0, stp, at_entry.1.0, unchanged, inside)
+
+  -- Arbitrary body length, return value and nested frames. Restoring SP
+  -- must expose the original record. The proof needs no assumption about
+  -- the contents of scratch registers, the current LR or temporary slots.
+  pub leave : (t : Cpu) → depth s.mem % 16 ≡ 0
+      → t.fp ≡ stack (depth s.mem + 16)
+      → release t.mem (depth s.mem + 16) ≡ some (saved s)
+      → placed img t.pc [ 0x910003bf, 0xa8c17bfd ]
+      → steps img 2 (live t) ≡ live (record t {
+          pc = t.pc + 4 + 4; mem = s.mem; fp = s.fp; link = s.link;
+        })
+  leave t alignment frame exposed at_exit =
+      let final = record t { pc = t.pc + 4 + 4 } in
+      let ldp = restore_frame img s final alignment in
+      rw (at_exit.0, frame, exposed, at_exit.1.0, ldp)
+
+  pub resume : (t : Cpu) (return_pc : ℕ) → depth s.mem % 16 ≡ 0
+      → s.link ≡ mapped return_pc → t.fp ≡ stack (depth s.mem + 16)
+      → release t.mem (depth s.mem + 16) ≡ some (saved s)
+      → placed img t.pc [ 0x910003bf, 0xa8c17bfd, 0xd65f03c0 ]
+      → steps img 3 (live t) ≡ live (record t {
+          pc = return_pc; mem = s.mem; fp = s.fp; link = mapped return_pc;
+        })
+  resume t return_pc alignment link frame exposed at_exit =
+      let ldp = leave t alignment frame exposed (at_exit.0, (at_exit.1.0, tt)) in
+      rw (next_step img 2 (live t), ldp, at_exit.1.1.0, link)
+
+  pub return_byte : (t : Cpu) (n : ℕ) → s.mem ≡ bottom
+      → s.fp ≡ caller_frame → s.link ≡ caller_link → t.fp ≡ stack 16
+      → release t.mem 16 ≡ some (saved s)
+      → placed img t.pc [ 0x910003bf, 0xa8c17bfd, 0xd65f03c0 ]
+      → rg t 0 ≡ some (bits n) → n < 256 → steps img 3 (live t) ≡ returned n
+  return_byte t n initial frame link current exposed at_exit result small =
+      let aligned : depth s.mem % 16 ≡ 0 = rw initial in
+      let ready : t.fp ≡ stack (depth s.mem + 16) = rw initial current in
+      let exact : release t.mem (depth s.mem + 16) ≡ some (saved s) = rw initial (rw initial at exposed) in
+      let ldp = leave t aligned ready exact (at_exit.0, (at_exit.1.0, tt)) in
+      let valid : ltb n 256 ≡ true = grind in
+      rw (next_step img 2 (live t), ldp, at_exit.1.1.0, link, frame, initial, result, valid)

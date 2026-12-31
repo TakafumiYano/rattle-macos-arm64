@@ -1,0 +1,146 @@
+-- The proof of same_turn follows the cases of RattleMachineTests.Run.
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Consistency across step budgets. The reference machine may admit many
+-- runs. We prove uniqueness for the runner used to obtain our witnesses.
+from Build.Mir use last_from, outcome
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use u8
+from RattleLanguage.Value use int
+from RattleMachine.Machine use State, Step, awaken, is_asleep, schedules, wakes_up, returned
+from RattleMachine.World use World
+from RattleMachineTests.Run use
+    Ending, Finishes, Schedule, ScriptState, ScriptThread, advance, after_step,
+    by_cases, ends_turn, first_memory, first_state, is_finished, live, over, run, state_of,
+    take_turn, thread_of, thread_present
+from RattleMachineTests.Script use ForeignScripts, no_scripts
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use Result, done, impossible, undefined
+from native.List use drop, get_elem?, get_or
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none, none-ne-some, some-injective
+from std.Path use refl, ap, sym, ◌∙◌, ◌≡◌
+
+-- Two partial answers are compatible when they cannot disagree on success.
+abbrev pub Agree : {A : Type 0} → Option A → Option A → Type 0
+Agree none _ = Unit
+Agree (some _) none = Unit
+Agree (some x) (some y) = x ≡ y
+
+mod _ {A : Type 0} where
+  absent : (a : Option A) → Agree a none
+  absent none = tt
+  absent (some _) = tt
+
+  equal : (a b : Option A) → Agree a b → (x y : A) → a ≡ some x → b ≡ some y → x ≡ y
+  equal none _ _ x _ h _ = absurd (none-ne-some x h)
+  equal (some _) none _ _ y _ h = absurd (none-ne-some y h)
+  equal (some u) (some v) h x y a b = sym (some-injective u x a) ∙ h ∙ some-injective v y b
+
+  conditional : (flag : Bool) (a b : Option A)
+      → Agree a b → Agree (cond flag a none) (cond flag b none)
+  conditional true _ _ h = h
+  conditional false _ _ _ = tt
+
+  alternatives : (b : Bool)
+      (yes1 yes2 : (Unit {0} → b ≡ true) → Option A)
+      (no1 no2 : (Unit {0} → b ≡ false) → Option A)
+      → ((t : Unit {0} → b ≡ true) → Agree (yes1 t) (yes2 t))
+      → ((f : Unit {0} → b ≡ false) → Agree (no1 f) (no2 f))
+      → Agree (by_cases b yes1 no1) (by_cases b yes2 no2)
+  alternatives true _ _ _ _ yes_case _ = yes_case (λ _. refl)
+  alternatives false _ _ _ _ _ no_case = no_case (λ _. refl)
+
+  optional : {B : Type 0} (selected : Option B)
+      (a b : Option A) (c d : B → Option A)
+      → Agree a b → ((x : B) → Agree (c x) (d x))
+      → Agree (elim selected [ none ↦ a | some x ↦ c x ])
+          (elim selected [ none ↦ b | some x ↦ d x ])
+  optional none _ _ _ _ absent_case _ = absent_case
+  optional (some x) _ _ _ _ _ found = found x
+
+mod _ (p : Program) (f : ForeignScripts p) where
+  abbrev Runner : Type 0
+  Runner = Schedule → (s : ScriptState p f) → Finishes p f (state_of p f s)
+
+  abbrev Consistent : Runner → Runner → Type 0
+  Consistent left right = (sc : Schedule) (s : ScriptState p f) → Agree (left sc s) (right sc s)
+
+  prepend : {before after : State} (step : Unit {0} → Step p before after)
+      (a b : Finishes p f after) → Agree a b
+      → Agree (after_step p f step a) (after_step p f step b)
+  prepend step none _ _ = tt
+  prepend step (some _) none _ = tt
+  prepend step (some x) (some y) h = λ i. ((h i).0,
+      λ _. RattleMachine.Machine.first_step (step tt) ((h i).1 tt))
+
+  mod _ (left right : Runner) (earlier : Consistent left right) where
+    missing : (sc : Schedule) (thread : ScriptThread) (threads : List ScriptThread) (world : World)
+        → Agree
+          (elim sc [ [] ↦ none | _ ∷ later ↦
+            cond (is_finished thread) (left later (live threads world)) none ])
+          (elim sc [ [] ↦ none | _ ∷ later ↦
+            cond (is_finished thread) (right later (live threads world)) none ])
+    missing [] _ _ _ = tt
+    missing (_ ∷ sc) thread threads world =
+        conditional (is_finished thread) _ _ (earlier sc (live threads world))
+
+    same_turn : (sc : Schedule) (threads : List ScriptThread) (world : World)
+        (me hint : ℕ) (selected : Option ScriptThread)
+        (present : Unit {0} → get_elem? threads me ≡ selected)
+        → Agree (take_turn p f left sc threads world me hint selected present)
+                (take_turn p f right sc threads world me hint selected present)
+    same_turn _ _ _ _ _ none _ = tt
+    same_turn sc threads world me hint (some thread) present =
+        alternatives (is_asleep world me) _ _ _ _
+          (λ asleep. prepend (λ _. wakes_up _ world me (asleep tt)) _ _
+            (earlier sc (live threads (awaken me world))))
+          (λ awake. optional (advance p f threads world me hint thread.0 thread.1) _ _ _ _
+            (missing sc thread threads world)
+            (λ move. prepend (λ _. schedules _ world me (thread_of thread)
+                (thread_present threads me thread (present tt)) (awake tt) (move.1 tt)) _ _
+              (earlier (cond (ends_turn p f thread.0) (drop 1 sc) sc) move.0)))
+
+  pub runner_consistent : (i j : ℕ) → Consistent (run p f i) (run p f j)
+  runner_consistent zero _ _ _ = tt
+  runner_consistent (suc i) zero sc s = absent (run p f (suc i) sc s)
+  runner_consistent (suc _) (suc _) _ (over _ _) = refl
+  runner_consistent (suc i) (suc j) sc (live threads world) =
+      let turn = get_or sc 0 (0, 0) in
+      same_turn (run p f i) (run p f j) (runner_consistent i j)
+        sc threads world turn.0 turn.1 _ (λ _. refl)
+
+  project : (s : State) (a b : Finishes p f s) → Agree a b
+      → Agree (bind a λ x. some x.0) (bind b λ x. some x.0)
+  project _ none _ _ = tt
+  project _ (some _) none _ = tt
+  project _ (some _) (some _) h = λ i. (h i).0
+
+mod _ (p : Program) (main : Invocation) (i j : ℕ) where
+  stable_from : (first : Result Memory)
+      → Agree (last_from p main i first) (last_from p main j first)
+  stable_from undefined = tt
+  stable_from impossible = tt
+  stable_from (done mem) =
+      let s = first_state p (no_scripts p) main [] mem in
+      project p (no_scripts p) (state_of p (no_scripts p) s) _ _
+          (runner_consistent p (no_scripts p) i j [] s)
+
+  pub stable : Agree (outcome p main i) (outcome p main j)
+  stable = stable_from (first_memory p (no_scripts p))
+
+  abbrev extract : Ending p (no_scripts p) → ℕ
+  extract (returned (int u8 (pos x)), []) = x
+  extract _ = 0
+
+  pub same_byte : (x y : ℕ)
+      → outcome p main i ≡ some (returned (int u8 (pos x)), [])
+      → outcome p main j ≡ some (returned (int u8 (pos y)), [])
+      → x ≡ y
+  same_byte x y a b = ap extract
+      (equal (outcome p main i) (outcome p main j) stable _ _ a b)

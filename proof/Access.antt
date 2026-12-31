@@ -1,0 +1,90 @@
+-- Loads and stores use byte widths. SP-based pre/post-index addressing
+-- creates or retires exactly one allocation. A pair transfers two words.
+from Build.A64 use Cpu, base, field, rd, rg, rn, set, sign_extend
+from Build.Image use Segment
+from Build.Storage use
+    Stack, Value, allocate, release, depth, stack, plus, offset, read, write
+from Prim.Native.Nat use ℕ, ◌*◌, ◌-◌, ◌/◌, ◌^◌
+from RattleLanguage.Options use only_if, ◌>>=◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌
+from std.Option use Option, none, some
+
+abbrev restore : Stack → Value → Option Stack
+restore mem (stack d) = release mem d
+restore _ _ = none
+
+abbrev pub immediate : Cpu → ℕ → Bool → Option Cpu
+immediate s i subtract = do
+  let x = field i 10 12 * 4096 ^ (field i 22 1)
+  a ← base s (rn i)
+  elim (eqb (rd i) 31) [
+    | true ↦ do
+      mem ← cond (subtract && eqb (rn i) 31) (allocate s.mem x)
+        (cond (not subtract && eqb x 0) (restore s.mem a) none)
+      some (record s { mem = mem })
+    | false ↦ do
+      v ← cond subtract (offset a 0 x) (plus a x)
+      cond (eqb i 0x910003fd) (some (record s { fp = v })) (set s (rd i) v)
+  ]
+
+mod _ (image : Segment) (s : Cpu) where
+  abbrev access : Bool → ℕ → Value → ℕ → Option Cpu
+  access true t a size = read image s.mem a size >>= set s t
+  access false t a size = do
+    x ← rg s t
+    mem ← write s.mem a size x
+    some (record s { mem = mem })
+
+  -- Unsigned immediate fields are scaled by the element width. Unscaled
+  -- addressing has a signed 9-bit displacement in bytes.
+  abbrev pub transfer : ℕ → Bool → Option Cpu
+  transfer i scaled = do
+    let size = 2 ^ (i / 0x40000000)
+    let loading = eqb (field i 22 1) 1
+    let mode = cond scaled 0 (field i 10 2)
+    let displacement = cond scaled (size * field i 10 12) (sign_extend 9 (field i 12 9))
+    a ← base s (rn i)
+    adjusted ← plus a displacement
+    elim (eqb mode 0) [
+      | true ↦ access loading (rd i) adjusted size
+      | false ↦ do
+        -- Generic post-index, except for the dedicated SP spill forms below.
+        _ ← only_if (eqb mode 1 && ltb (rn i) 16 && not (eqb (rn i) (rd i))) tt
+        after ← access loading (rd i) a size
+        set after (rn i) adjusted
+    ]
+
+  abbrev pub push : Bool → Bool → Option Cpu
+  push pair fp = do
+    mem ← allocate s.mem 16
+    let d = depth mem
+    a ← rg s (cond fp 29 9)
+    first ← write mem (stack d) 8 a
+    second ← cond pair (rg s (cond fp 30 10) >>= write first (stack (d - 8)) 8) (some first)
+    some (record s { mem = second })
+
+  abbrev pub pop : Bool → Bool → Option Cpu
+  pop pair fp = do
+    let d = depth s.mem
+    _ ← only_if (leb 16 d) tt
+    mem ← release s.mem (d - 16)
+    a ← read image s.mem (stack d) 8
+    let next = record s { mem = mem }
+    elim pair [
+      | true ↦ do
+        b ← read image s.mem (stack (d - 8)) 8
+        cond fp (some (record next { fp = a; link = b }))
+          (set next 9 a >>= λ first. set first 10 b)
+      | false ↦ set next 9 a
+    ]
+
+  abbrev pub store_pair : Option Cpu
+  store_pair = do
+    a ← rg s 9
+    b ← rg s 10
+    c ← rg s 11
+    first ← write s.mem a 8 b
+    more ← plus a 8
+    mem ← write first more 8 c
+    some (record s { mem = mem })

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile Rattle programs to native Apple Silicon Mach-O executables."""
+"""Compile Rattle to Apple Silicon Mach-O. Check the emitted bytes with AnTT."""
 from __future__ import annotations
 
 import argparse
@@ -13,67 +13,173 @@ import tempfile
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent / "compiler"))
-from emit import emit, output
+from emit import apple_check, direct, emit, output
 from frontend import compile_inputs
 from host import CACHE, environment, prepared
 from ir import BuildError, closure, main_ids, require
-from targets import PIN, mac_source
+from library import check_library
+from prove import ARM_STEPS, MIR_STEPS, prove, prove_theorems
+from targets import PIN, digest, mac_source
 
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="verb", required=True)
     sub.add_parser("doctor", help="check the toolchain and prepare the pinned reference compiler")
-    build = sub.add_parser("build", help="compile a .rt program with fn main() -> u8")
-    build.add_argument("source", type=Path)
+    theory = sub.add_parser("prove", help="recheck the general theorems without an application")
+    theory.add_argument("--work", type=Path, help="keep proof project and audit in a new directory")
+    theory.add_argument("--core-from", type=Path, metavar="WORK",
+                        help="also prove the standard library equations of a retained core build")
+    build = sub.add_parser("build", help="compile and prove a closed fn main() -> u8")
+    verify = sub.add_parser("verify", help="prove an existing file without launching it")
+    for cmd in (build, verify):
+        cmd.add_argument("source", type=Path)
+        mode = cmd.add_mutually_exclusive_group()
+        mode.add_argument("--freestanding", action="store_true",
+                          help="one source file and empty core (default for verified builds)")
+        mode.add_argument("--with-core", action="store_true",
+                          help="check the app source with a pinned, precompiled library context")
+        if cmd is verify:
+            mode.add_argument("--core-from", type=Path, metavar="WORK",
+                              help="recheck a retained build's pinned library, without rebuilding core")
+        cmd.add_argument("--work", type=Path, help="keep proof inputs and audit in a new directory")
+        cmd.add_argument("--mir-steps", type=int, default=MIR_STEPS, help="MIR witness step budget")
+        cmd.add_argument("--arm-steps", type=int, default=ARM_STEPS, help="A64 instruction budget")
     build.add_argument("-o", "--output", type=Path, required=True)
-    build.add_argument("--unproved", action="store_true", required=True,
-                       help="acknowledge that the arm64 backend has no correctness proof")
-    build.add_argument("--freestanding", action="store_true",
-                       help="use an empty core crate for primitive-only programs")
+    ack = build.add_mutually_exclusive_group()
+    ack.add_argument("--verified", action="store_true", help="require kernel acceptance (default)")
+    ack.add_argument("--unproved", action="store_true",
+                     help="legacy unchecked build, defaulting to full core. No certificate.")
     build.add_argument("--check-exit", type=int, metavar="N",
-                       help="run the new program twice and require silent exit status N")
-    build.add_argument("--work", type=Path, help="keep intermediate files in a new directory")
+                       help="also execute twice and require silent status N")
+    verify.add_argument("executable", type=Path)
+    verify.add_argument("--certificate", type=Path,
+                        help="require exact agreement with this proof as well as rechecking")
     return p
+
+
+def validate_paths(opt, src):
+    dest = opt.output.expanduser().absolute()
+    require(dest.suffix not in (".s", ".rt", ".json", ".antt"), "choose a separate executable output")
+    for suffix in ("", ".s", ".json", ".proof.antt"):
+        path = Path(str(dest) + suffix)
+        require(not path.is_symlink() and src != path.resolve()
+                and (not path.exists() or path.is_file()), f"invalid output: {path}")
+    require(opt.check_exit is None or 0 <= opt.check_exit <= 255, "invalid exit status")
+    require(not opt.unproved or not Path(str(dest) + ".proof.antt").exists(),
+            "choose a new output for --unproved to avoid a stale certificate")
+    return dest
+
+
+def publish(pending, dest):
+    """The executable is committed last. Restore previous files on an I/O error."""
+    with tempfile.TemporaryDirectory(prefix=".previous-", dir=pending[0].parent) as backup:
+        replace_all(pending, dest, Path(backup))
+
+
+def replace_all(pending, dest, backup):
+    changed = []
+    try:
+        for path in pending:
+            target = dest.parent / path.name
+            old = backup / str(len(changed))
+            if target.exists():
+                os.link(target, old)
+            changed.append((target, old))
+            os.replace(path, target)
+    except OSError:
+        for target, old in reversed(changed):
+            if old.exists():
+                os.replace(old, target)
+            else:
+                target.unlink(missing_ok=True)
+        raise
 
 
 def main():
     opt = parser().parse_args()
-    if opt.verb == "build":
+    if opt.verb in ("build", "verify"):
         src = opt.source.expanduser().resolve(strict=True)
         require(src.is_file() and src.suffix == ".rt", "choose a .rt file")
-        mac_source(src)
-        dest = opt.output.expanduser().absolute()
-        report = Path(str(dest) + ".json")
-        require(dest.suffix not in (".s", ".rt", ".json"), "choose a separate executable output")
-        for path in (dest, Path(str(dest) + ".s"), report):
-            require(not path.is_symlink() and src != path.resolve()
-                    and (not path.exists() or path.is_file()), f"invalid output: {path}")
-        require(opt.check_exit is None or 0 <= opt.check_exit <= 255, "invalid exit status")
+        source = mac_source(src)
+        build = opt.verb == "build"
+        if build:
+            dest = validate_paths(opt, src)
+        else:
+            dest = opt.executable.expanduser().resolve(strict=True)
+            require(dest.is_file(), "choose a Mach-O executable")
+        unchecked = build and opt.unproved
+        retained = None if build else opt.core_from
+        full = opt.with_core or retained is not None or (unchecked and not opt.freestanding)
+        require(0 < opt.mir_steps <= 2**31 and 0 < opt.arm_steps <= 2**31,
+                "invalid proof step budget")
     repo, host, env = environment()
     rt = prepared(repo, host, env)
     if opt.verb == "doctor":
         print(f"Rattle {PIN}\n{output('/usr/bin/file', host)}")
         print(output("/usr/bin/xcrun", "clang", "--version").splitlines()[0])
-        print("Target: arm64-apple-macos13.0, experimental stage0 --unproved")
+        print("Target: arm64-apple-macos13.0. Proof checker: AnTT (--no-cache).")
         return
-    print("Rattle stage0 --unproved -> Darwin arm64", flush=True)
+
     with contextlib.ExitStack() as scope:
         if opt.work:
             project = opt.work.expanduser().resolve()
             project.mkdir(exist_ok=False, parents=True)
         else:
             project = Path(scope.enter_context(tempfile.TemporaryDirectory(dir=CACHE, prefix="build-")))
-        work, inputs, skips = compile_inputs(
-            rt, env, project, {"app": (src, [])}, src.parent, full=not opt.freestanding)
+        if opt.verb == "prove":
+            prove_theorems(rt, host, project / "proof")
+            if opt.core_from:
+                check_library(rt, host, project / "core", opt.core_from.expanduser().resolve(strict=True))
+            return
+        context = "source bytes with pinned core" if full else "source bytes"
+        mode = "stage0 --unproved" if unchecked else f"AnTT: {context} to Mach-O"
+        print(f"Rattle -> Darwin arm64 ({mode})", flush=True)
+        work = None
+        if retained is not None:
+            work = retained.expanduser().resolve(strict=True) / "proof"
+            require((work / "src/Crate_core.antt").is_file(), "missing retained core context")
+        elif build or full:
+            work, inputs, skips = compile_inputs(
+                rt, env, project, {"app": (src, [])}, src.parent, full=full)
+            require(inputs[src.name]["sha256"] == digest(source), "input changed during compilation")
+        options = dict(work=work if full else None, mir_steps=opt.mir_steps, arm_steps=opt.arm_steps)
+        if not build:
+            raw = dest.read_bytes()
+            supplied = opt.certificate.expanduser().read_bytes() if opt.certificate else None
+            prove(rt, host, project / "proof", source, raw, supplied=supplied, **options)
+            require(apple_check(dest)["sha256"] == digest(raw) and src.read_bytes() == source,
+                    "input changed during verification")
+            print("Verified without executing the program.")
+            return
+
         os.environ.update({k: env[k] for k in ("RTMAC_LOCK", "RTMAC_HOST", "PYTHONUTF8")})
         entry = main_ids(work, env["ANTT"], ["app"])["app"]
         parts = closure(work, env["ANTT"], [entry])
-        info = emit(parts, dest, entry, expected=opt.check_exit)
-        evidence = {"source": inputs, "program": info, "rattle_commit": PIN,
-                    "skipped_core": skips, "mode": "stage0 --unproved",
-                    "freestanding": opt.freestanding}
-        report.write_text(json.dumps(evidence, sort_keys=True, indent=2) + "\n")
+        dest.parent.mkdir(exist_ok=True, parents=True)
+        with tempfile.TemporaryDirectory(prefix=".rtmac-", dir=dest.parent) as temp:
+            candidate = Path(temp) / dest.name
+            info = emit(parts, candidate, entry)
+            evidence = {"source": inputs, "program": info, "rattle_commit": PIN,
+                        "skipped_core": skips, "mode": mode, "freestanding": not full}
+            pending = [Path(str(candidate) + ".s")]
+            if not unchecked:
+                cert, proof = prove(rt, host, project / "proof", source, candidate.read_bytes(),
+                                    expected=opt.check_exit, **options)
+                require(info["sha256"] == proof["image_sha256"], "linked bytes changed")
+                evidence["proof"] = proof
+                witness = Path(str(candidate) + ".proof.antt")
+                witness.write_bytes(cert)
+                pending.append(witness)
+            if opt.check_exit is not None:
+                info["expected_exit"] = opt.check_exit
+                info["direct_exits"] = direct(candidate, opt.check_exit)
+                print(f"  Native exits: {info['direct_exits']}", flush=True)
+            require(digest(candidate.read_bytes()) == info["sha256"] and src.read_bytes() == source,
+                    "source or executable changed before publication")
+            record = Path(str(candidate) + ".json")
+            record.write_text(json.dumps(evidence, sort_keys=True, indent=2) + "\n")
+            publish([*pending, record, candidate], dest)
         print(dest)
 
 

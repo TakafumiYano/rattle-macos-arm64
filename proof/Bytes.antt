@@ -1,0 +1,58 @@
+-- The packet tree is only an index. Expose a second, sequential view of
+-- the file and prove that every aligned fetch uses its four literal octets.
+from Build.Image use Image, Segment, fetch, instruction, octet, u32
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌%◌, ◌*◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from RattleLanguage.Options use only_if
+from native.Bool use eqb, leb
+from std.Bool use Bool, true, false, ◌&&◌
+from native.Nat use div-div-eq-div-mul, pow-add
+from std.List use List, [], ◌∷◌
+from std.Option use some, none-ne-some, some-injective
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub zeros : ℕ → List ℕ
+zeros zero = []
+zeros (suc n) = 0 ∷ zeros n
+
+abbrev pub consecutive : Image → ℕ → ℕ → List ℕ
+consecutive _ _ zero = []
+consecutive f i (suc n) = octet f i ∷ consecutive f (i + 1) n
+
+abbrev pub unpack : Image → List ℕ
+unpack f = consecutive f 0 f.size
+
+abbrev window : Image → ℕ → ℕ
+window f i = fetch f.contents (i / 64) / (2 ^ (8 * (i % 64)))
+
+next : (f : Image) (i : ℕ) → i % 64 < 63 → window f (i + 1) ≡ window f i / 256
+next f i in_packet =
+    let packet : (i + 1) / 64 ≡ i / 64 = omega in
+    let shift : 8 * ((i + 1) % 64) ≡ 8 * (i % 64) + 8 = omega in
+    rw (packet, shift, pow-add 2 (8 * (i % 64)) 8)
+        (sym (div-div-eq-div-mul (fetch f.contents (i / 64)) (2 ^ (8 * (i % 64))) 256))
+
+four : (a b c d : ℕ) → b ≡ a / 256 → c ≡ b / 256 → d ≡ c / 256
+    → a % 0x100000000 ≡ a % 256 + 256 * (b % 256 + 256 * (c % 256 + 256 * (d % 256)))
+four a b c d p q r = omega only (p, q, r)
+
+abbrev pub little : Image → ℕ → ℕ
+little f i = octet f i + 256 * (octet f (i + 1)
+    + 256 * (octet f (i + 1 + 1) + 256 * octet f (i + 1 + 1 + 1)))
+
+pub little_endian : (f : Image) (i : ℕ) → i % 4 ≡ 0 → u32 f i ≡ little f i
+little_endian f i aligned =
+    four (window f i) (window f (i + 1)) (window f (i + 1 + 1))
+      (window f (i + 1 + 1 + 1)) (next f i omega) (next f (i + 1) omega)
+      (next f (i + 1 + 1) omega)
+
+found : (p : Bool) (word w : ℕ) → only_if p word ≡ some w → (p ≡ true) × (w ≡ word)
+found true word w h = (refl, sym (some-injective word w h))
+found false _ w h = absurd (none-ne-some w h)
+
+pub fetch_sound : (s : Segment) (pc w : ℕ) → instruction s pc ≡ some w
+    → (s.start ≤ pc) × (pc + 4 ≤ s.limit) × (pc % 4 ≡ 0) × (w ≡ little s.file pc)
+fetch_sound s pc w h =
+    let (bounds, value) = found
+      (leb s.start pc && leb (pc + 4) s.limit && eqb (pc % 4) 0) (u32 s.file pc) w h in
+    let aligned : pc % 4 ≡ 0 = grind in
+    (grind, grind, aligned, value ∙ little_endian s.file pc aligned)

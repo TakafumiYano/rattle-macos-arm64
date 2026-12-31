@@ -1,0 +1,35 @@
+-- The proposers, the output bytes, and both budgets may all differ. If
+-- both images are certified for the same source and library context,
+-- every observation of either machine must give the very same byte.
+from Build.Execution use Trace
+from Build.Image use Image
+from Build.Machine use returned
+from Build.Mir use entry, outcome, program
+from Build.Reference use Library, PreservesIn
+from Build.Refinement use Compiled
+from Build.Stable use same_byte
+from Prim.Native.Nat use ℕ
+from RattleMini.Source use Source
+from std.List use List
+from std.Option use some-injective
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+pub consistent : {src : Source} {ids : List ℕ} {left right : Image}
+    (a : Compiled src ids left) (b : Compiled src ids right)
+    → a.correct.status ≡ b.correct.status
+consistent {src} a b =
+    let same = some-injective a.statics b.statics (sym a.exact ∙ b.exact) in
+    let transported = ap (λ ss. outcome (program src ss) (entry src) b.correct.source_budget) same in
+    same_byte (program src a.statics) (entry src) a.correct.source_budget b.correct.source_budget
+      a.correct.status b.correct.status a.correct.evaluated (transported ∙ b.correct.evaluated)
+
+pub independent : {lib : Library} {input : List ℕ} {left right : Image}
+    (a : PreservesIn lib input left) (b : PreservesIn lib input right)
+    (first : Trace a.compiled.correct.target.segment)
+    (second : Trace b.compiled.correct.target.segment)
+    (i j x y : ℕ)
+    → first.at i ≡ returned x → second.at j ≡ returned y → x ≡ y
+independent a b first second i j x y observed other =
+    a.compiled.correct.target.unique first i x observed
+      ∙ consistent a.compiled b.compiled
+      ∙ sym (b.compiled.correct.target.unique second j y other)

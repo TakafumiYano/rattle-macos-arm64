@@ -1,8 +1,8 @@
 # Rattle for Apple Silicon
 
-[`rtmac`](rtmac) は Rattle の `.rt` ファイルから、Apple Silicon 用の Mach-O 実行ファイルを生成する実験版コンパイラです。生成したプログラムは macOS 上で直接動きます。Blink は不要です。
+[`rtmac`](rtmac) は Rattle のソースを Apple Silicon 用の Mach-O 実行ファイルに変換します。通常のビルドでは、ソースと機械語が同じ終了値を返すことを AnTT で証明し、証明書を実行ファイルに添えます。生成したプログラムは macOS 上で直接動き、Blink は不要です。
 
-**対応範囲**　整数、分岐、ループ、関数呼び出し、再帰などを扱います。浮動小数点演算や可変の静的データには未対応です。arm64 向けコード生成の正しさは形式証明されていないため、ビルド時に `--unproved` を指定します。
+**証明の対象** は、外部入力や入出力のない、1 ファイルの `fn main() -> u8` です。整数演算、分岐、ループ、関数呼び出し、再帰を含む例があります。証明は受理した出力の終了値とモデル上の停止性を扱います。対応する言語機能と前提は [形式証明の詳細](proof/README.md) にまとめました。
 
 ## まず動作例を試すには？
 
@@ -15,7 +15,7 @@ echo $?  # 42
 echo $?  # 117
 ```
 
-どちらも結果を終了コードで返します。[answer](examples/answer/src/main.rt) は 1 から 8 までの和に 6 を足します。[abi](examples/abi/src/main.rt) は 12 個の引数を渡す関数、再帰、符号付き・符号なし整数の演算を検査します。
+どちらも結果を終了コードで返します。[answer](examples/answer/src/main.rt) は 1 から 8 までの和に 6 を足します。[abi](examples/abi/src/main.rt) は 12 引数の関数、再帰、符号付き・符号なし整数の演算を検査します。
 
 ## コンパイラを準備するには？
 
@@ -30,22 +30,30 @@ rustup toolchain install nightly-2026-08-15 --profile minimal
 ./rtmac doctor
 ```
 
-[セットアップ](tools/setup.sh) は [Rattle の固定リビジョン](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56) を取得し、コンパイル時に使う AnTT を Mac 上でビルドします。依存物は `.toolchain/`、作業用のコピーは `.cache/` に置きます。
+[セットアップ](tools/setup.sh) は [Rattle の固定リビジョン](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56) を取得し、証明を検査する AnTT を Mac 上でビルドします。依存物は `.toolchain/`、作業用のコピーは `.cache/` に置きます。
 
-## ソースから作り直すには？
+## ソースから証明付きでビルドするには？
 
-次のコマンドで生成した実行ファイルを各 2 回起動し、終了コードを確認します。`--freestanding` は組み込みの基本型を使う例に向けて、空の `core` を選びます。
+次のコマンドは、各ソースから実行ファイルを生成して証明を検査します。`--check-exit` を指定すると、証明に合格したプログラムをさらに 2 回起動し、指定した終了値と照合します。
 
 ```sh
-./rtmac build --unproved --freestanding examples/answer/src/main.rt -o build/answer --check-exit 42
-./rtmac build --unproved --freestanding examples/abi/src/main.rt -o build/abi --check-exit 117
+./rtmac build examples/answer/src/main.rt -o build/answer --check-exit 42
+./rtmac build examples/abi/src/main.rt -o build/abi --check-exit 117
 file build/answer build/abi
 ```
 
-`build/` には実行ファイル、生成したアセンブリ（`.s`）、入力と実行結果の記録（`.json`）が並びます。コンパイラの回帰試験は `python3 tests/test_native.py`、整数演算の比較試験は `python3 tests/scalars.py` で実行できます。
+`build/` には実行ファイル、証明書（`.proof.antt`）、アセンブリ（`.s`）、検査記録（`.json`）が並びます。証明が成立しなければ、既存の出力を置き換えずに停止します。明示的に `--unproved` を指定した場合だけ、証明を省略して別の出力先にビルドできます。
 
-## コード生成はどこで行う？
+## 証明を再検査するには？
 
-[参照コンパイラのフロントエンド](compiler/frontend.py) が中間表現を作ります。[Mach.antt](antt/Mach.antt) と [ir.py](compiler/ir.py) が必要な関数とデータを取り出し、[arm64.py](compiler/arm64.py) が AArch64 命令を生成します。[emit.py](compiler/emit.py) は Apple のツールでアセンブルとリンクを実行し、CPU の種類、署名、依存ライブラリを確認します。
+`prove` は [一般定理](proof/Theorems.antt) を検査します。`verify` はソースと実行ファイルを読み直し、プログラムを起動せずに証明を再構成します。`--certificate` を指定すると、同梱の証明書との一致も確認します。
 
-この移植は非公式です。Rattle 由来のコード、変更箇所、ライセンスは [NOTICE.md](NOTICE.md) に記載しています。
+```sh
+./rtmac prove
+./rtmac verify examples/answer/src/main.rt examples/answer/answer \
+  --certificate examples/answer/answer.proof.antt
+./rtmac verify examples/abi/src/main.rt examples/abi/abi \
+  --certificate examples/abi/abi.proof.antt
+```
+
+この移植は非公式です。[証明の読み方と試験手順](proof/README.md) に、標準ライブラリを使う方法、保証の範囲、検査記録の保存方法を記載しています。Rattle 由来のコードとライセンスは [NOTICE.md](NOTICE.md) を参照してください。

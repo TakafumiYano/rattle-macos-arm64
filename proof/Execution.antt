@@ -1,0 +1,103 @@
+-- The bounded evaluator supplies witnesses, not the definition of a run.
+-- These theorems hold for arbitrary segments and arbitrary bounds. Once
+-- returned, a trace only stutters. A fault would be absorbing as well.
+from Build.A64 use initial
+from Build.Image use Image, Segment, load
+from Build.Machine use State, after_load, fault, live, result, returned, steps, tick
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
+from native.Nat use add-zero, add-suc, add_comm
+from std.Logic use ◌≢◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+
+abbrev pub advance : Segment → State → State
+advance img (live s) = tick img s
+advance _ (returned n) = returned n
+advance _ fault = fault
+
+pub record Trace (img : Segment) : Type 0 where
+  pub at : ℕ → State
+  pub start : at 0 ≡ live (initial img)
+  pub follows : (i : ℕ) → at (suc i) ≡ advance img (at i)
+
+mod _ (img : Segment) where
+  pub next_step : (n : ℕ) (s : State)
+      → steps img (suc n) s ≡ advance img (steps img n s)
+  next_step zero (live _) = refl
+  next_step zero fault = refl
+  next_step zero (returned _) = refl
+  next_step (suc n) (live s) = next_step n (tick img s)
+  next_step (suc _) fault = refl
+  next_step (suc _) (returned _) = refl
+
+  abbrev pub canonical : Trace img
+  canonical = record {
+    at = λ n. steps img n (live (initial img));
+    start = refl;
+    follows = λ i. next_step i (live (initial img));
+  }
+
+  pub agrees : (t : Trace img) (i : ℕ) → t.at i ≡ canonical.at i
+  agrees t zero = t.start
+  agrees t (suc i) = t.follows i ∙ ap (advance img) (agrees t i) ∙ sym (canonical.follows i)
+
+  pub stays : (t : Trace img) (n extra : ℕ) (s : State)
+      → advance img s ≡ s → t.at n ≡ s → t.at (n + extra) ≡ s
+  stays t n zero s fixed at_n = ap t.at (add-zero n) ∙ at_n
+  stays t n (suc k) s fixed at_n =
+      ap t.at (add-suc n k) ∙ t.follows (n + k)
+      ∙ ap (advance img) (stays t n k s fixed at_n) ∙ fixed
+
+  -- Two observations, even at different times and on different runs.
+  pub unique_stop : (a b : Trace img) (m n : ℕ) (x y : State)
+      → advance img x ≡ x → advance img y ≡ y
+      → a.at m ≡ x → b.at n ≡ y → x ≡ y
+  unique_stop a b m n x y fixed_x fixed_y p q =
+      sym (stays a m n x fixed_x p) ∙ agrees a (m + n)
+      ∙ ap canonical.at (add_comm m n)
+      ∙ sym (agrees b (n + m)) ∙ stays b n m y fixed_y q
+
+abbrev pub Live : State → Type 0
+Live (live _) = Unit
+Live _ = ⊥
+
+abbrev bad : State → Type 0
+bad fault = Unit
+bad _ = ⊥
+
+abbrev read_status : State → ℕ
+read_status (returned n) = n
+read_status _ = 0
+
+-- The result is about all traces of the loaded file. No fuel exhaustion
+-- or fault case supplies a successful witness.
+pub record Executes (file : Image) (code : ℕ) : Type 0 where
+  pub segment : Segment
+  pub loaded : load file ≡ some segment
+  pub exists_run : Trace segment
+  pub bound : ℕ
+  pub terminates : (t : Trace segment) → t.at bound ≡ returned code
+  pub safe : (t : Trace segment) (k : ℕ) → t.at k ≢ fault
+  pub no_divergence : (t : Trace segment) → ((k : ℕ) → Live (t.at k)) → ⊥
+  pub unique : (t : Trace segment) (k v : ℕ) → t.at k ≡ returned v → v ≡ code
+
+mod _ (file : Image) (fuel code : ℕ) where
+  from_load : (loaded : Option Segment) → load file ≡ loaded
+      → after_load fuel loaded ≡ returned code → Executes file code
+  from_load none _ h = absurd (subst bad h tt)
+  from_load (some img) loaded h = record {
+    segment = img;
+    loaded = loaded;
+    exists_run = canonical img;
+    bound = fuel;
+    terminates = λ t. agrees img t fuel ∙ h;
+    safe = λ t k hit.
+      subst bad (unique_stop img t (canonical img) k fuel fault (returned code) refl refl hit h) tt;
+    no_divergence = λ t forever. subst Live (agrees img t fuel ∙ h) (forever fuel);
+    unique = λ t k v hit.
+      ap read_status
+        (unique_stop img t (canonical img) k fuel (returned v) (returned code) refl refl hit h);
+  }
+
+  pub terminates_safely : result file fuel ≡ returned code → Executes file code
+  terminates_safely = from_load (load file) refl

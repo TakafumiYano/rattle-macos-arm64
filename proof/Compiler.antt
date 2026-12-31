@@ -1,0 +1,46 @@
+-- A proof-producing backend with an untrusted code proposal. Compilation
+-- is partial. There is no case in which an unchecked fallback counts as
+-- a successful compilation. The producer need not be implemented in AnTT.
+from Build.Image use Image
+from Build.Refinement use Compiled, accepts, compiled_of_accepted
+from Prim.Native.Nat use ℕ
+from RattleMini.Source use Source
+from RattleReference.Darwin use apple_arm64
+from std.Bool use Bool, true, false
+from std.List use List
+from std.Option use Option, some, none, none-ne-some, some-injective
+from std.Path use refl, subst, ◌≡◌
+
+abbrev keep : Bool → Image → Option Image
+keep true file = some file
+keep false _ = none
+
+abbrev pub Producer : Type 0
+Producer = Source → Option Image
+
+mod _ (src : Source) (ids : List ℕ) (mir_fuel arm_fuel : ℕ) where
+  abbrev pub validate : Option Image → Option Image
+  validate none = none
+  validate (some image) = keep (accepts src ids image mir_fuel arm_fuel) image
+
+  abbrev pub compile : Producer → Option Image
+  compile proposal = validate (proposal src)
+
+  mod _ (platform : src.declarations.target ≡ apple_arm64) (out : Image) where
+    retained : (image : Image) (accepted : Bool)
+        → accepts src ids image mir_fuel arm_fuel ≡ accepted
+        → keep accepted image ≡ some out → Compiled src ids out
+    retained _ false _ h = absurd (none-ne-some out h)
+    retained image true ok h = subst (Compiled src ids) (some-injective image out h)
+        (compiled_of_accepted src ids image mir_fuel arm_fuel platform ok)
+
+    pub validation_correct : (proposal : Option Image)
+        → validate proposal ≡ some out → Compiled src ids out
+    validation_correct none h = absurd (none-ne-some out h)
+    validation_correct (some image) h =
+        retained image (accepts src ids image mir_fuel arm_fuel) refl h
+
+    -- For every producer and every input, returning a file implies refinement.
+    pub compiler_correct : (proposal : Producer)
+        → compile proposal ≡ some out → Compiled src ids out
+    compiler_correct proposal = validation_correct (proposal src)

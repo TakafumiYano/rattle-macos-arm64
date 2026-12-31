@@ -1,0 +1,124 @@
+-- One transition fetches one little-endian A64 instruction. The decoder
+-- accepts only forms implemented below. Unrecognized encodings, traps,
+-- missing inputs and invalid memory accesses lead to 'fault', never a byte.
+from Build.A64 use
+    Cpu, binary, bool_word, condition, extend, field, initial, lanes, msub, rd, rg, set,
+    sign_extend, unary, wide
+from Build.Access use immediate, pop, push, store_pair, transfer
+from Build.Image use Image, Segment, instruction, load
+from Build.Storage use Value, bits, caller_frame, caller_link, depth, mapped, modulus, scalar, wrap
+from Prim.Native.Nat use
+    bit_and, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLemmas.Tests use if◌then◌else◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, true, false, cond, not
+from std.Option use Option, none, some
+
+pub data State : Type 0 where
+  live : Cpu → State
+  returned : ℕ → State
+  fault : State
+
+abbrev jump : ℕ → ℕ → ℕ → ℕ
+jump pc width imm = (pc + 4 * sign_extend width imm) % modulus
+
+abbrev returning : Cpu → Value → Value → Option State
+returning s (mapped p) _ = some (live (record s { pc = p }))
+returning s caller_link caller_frame = do
+  _ ← only_if (eqb (depth s.mem) 0) tt
+  n ← rg s 0 >>= scalar
+  only_if (ltb n 256) (returned n)
+returning _ _ _ = none
+
+abbrev address_page : Cpu → ℕ → ℕ → Option Cpu
+address_page s pc i =
+    let page = pc / 4096 in
+    let imm = field i 5 19 * 4 + field i 29 2 in
+    let target = (page + sign_extend 21 imm) * 4096 % modulus in
+    cond (ltb target 0x100000000) (set s (rd i) (mapped target)) none
+
+abbrev decrement : Cpu → Option Cpu
+decrement s = do
+  x ← rg s 12 >>= scalar
+  let next = record s { flags = some (bits x, bits 1) }
+  set next 12 (wrap (x + modulus - 1))
+
+abbrev branch_if : Cpu → ℕ → ℕ → Bool → Option Cpu
+branch_if s pc i flag =
+    some (record s { pc = cond flag (jump pc 19 (field i 5 19)) s.pc })
+
+-- Only 64-bit encodings and the exact half/byte forms emitted by Writer
+-- are accepted. Register fields remain symbolic after the opcode test.
+abbrev data_op : Cpu → ℕ → ℕ → Option Cpu
+data_op s pc i =
+    let masked = λ (mask code : ℕ). eqb (bit_and i mask) code in
+    if masked 0xff800000 0xd2800000 then wide s i false              -- MOVZ
+    else if masked 0xff800000 0xf2800000 then wide s i true           -- MOVK
+    else if masked 0xffff0000 0xd3400000 then extend s i false        -- UBFX, lsb 0
+    else if masked 0xffff0000 0x93400000 then extend s i true         -- SBFX, lsb 0
+    else if masked 0xffff0fe0 0x9a9f07e0 then                       -- CSET
+      (condition s (bit_xor (field i 12 4) 1) >>= λ x. set s (rd i) (bool_word x))
+    else if masked 0xffe08000 0x9b008000 then msub s i
+    else if eqb i 0xf100058c then decrement s                        -- SUBS x12,x12,#1
+    else if masked 0x9f000000 0x90000000 then address_page s pc i    -- ADRP
+    else if masked 0xfffffc00 0xdac00000 then unary s i true         -- RBIT
+    else if masked 0xfffffc00 0xdac01000 then unary s i false        -- CLZ
+    else if eqb i 0x9e670120 then lanes s i
+    else if masked 0xff000000 0x0e000000 then lanes s i
+    else binary s i
+
+-- s.pc is the fall-through address. pc is the address of the instruction.
+abbrev execute : Segment → Cpu → ℕ → ℕ → Option Cpu
+execute image s pc i =
+    let masked = λ (mask code : ℕ). eqb (bit_and i mask) code in
+    if masked 0x3f800000 0x39000000 then transfer image s i true
+    else if eqb i 0xf81f0fe9 then push image s false false
+    else if eqb i 0xf84107e9 then pop image s false false
+    else if masked 0x3fa00000 0x38000000 then transfer image s i false
+    else if masked 0xff800000 0xd1000000 then immediate s i true
+    else if masked 0xff800000 0x91000000 then immediate s i false
+    else if masked 0x7c000000 0x14000000 then some (record s {       -- B, BL
+      link = cond (ltb i 0x80000000) s.link (mapped s.pc);
+      pc = jump pc 26 (i % 0x4000000);
+    })
+    else if masked 0xff000000 0xb5000000 then                       -- CBNZ
+      (rg s (rd i) >>= scalar >>= λ x. branch_if s pc i (not (eqb x 0)))
+    else if masked 0xff000010 0x54000000 then                       -- B.cond
+      (condition s (i % 16) >>= branch_if s pc i)
+    else if eqb i 0xa9bf7bfd then push image s true true
+    else if eqb i 0xa8c17bfd then pop image s true true
+    else if eqb i 0xa9bf2be9 then push image s true false
+    else if eqb i 0xa8c12be9 then pop image s true false
+    else if eqb i 0xa9002d2a then store_pair image s
+    else data_op s pc i
+
+abbrev pub decode_step : Segment → Cpu → ℕ → Option State
+decode_step image s i =
+    cond (eqb i 0xd65f03c0) (returning s s.link s.fp)
+      (cond (eqb (bit_and i 0xffe0001f) 0xd4200000) none  -- BRK #imm16
+        (execute image (record s { pc = s.pc + 4 }) s.pc i >>= λ next. some (live next)))
+
+abbrev pub finish : Option State → State
+finish none = fault
+finish (some next) = next
+
+abbrev pub on_word : Segment → Cpu → Option ℕ → State
+on_word _ _ none = fault
+on_word image s (some w) = finish (decode_step image s w)
+
+abbrev pub tick : Segment → Cpu → State
+tick image s = on_word image s (instruction image s.pc)
+
+abbrev pub steps : Segment → ℕ → State → State
+steps _ zero s = s
+steps image (suc n) (live s) = steps image n (tick image s)
+steps _ (suc _) fault = fault
+steps _ (suc _) (returned n) = returned n
+
+abbrev pub after_load : ℕ → Option Segment → State
+after_load _ none = fault
+after_load fuel (some image) = steps image fuel (live (initial image))
+
+abbrev pub result : Image → ℕ → State
+result file fuel = after_load fuel (load file)

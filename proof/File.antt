@@ -1,0 +1,88 @@
+-- Relate the accelerated machine to an ordinary sequential byte list.
+-- These theorems quantify over every instruction actually executed, not
+-- just over the entry instruction or a particular emitted template.
+from Build.Bytes use consecutive, fetch_sound, little, unpack
+from Build.Image use Image, Segment, attach, fits, instruction, layout, load, locate, octet
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleLanguage.Options use only_if
+from native.List use length, get_or
+from native.Nat use add-zero, zero-add
+from std.Bool use Bool, true, false
+from std.List use List
+from std.Option use Option, none, some, none-ne-some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+sized : (f : Image) (pos n : ℕ) → length (consecutive f pos n) ≡ n
+sized _ _ zero = refl
+sized f pos (suc n) = ap suc (sized f (pos + 1) n)
+
+select : (f : Image) (pos n i : ℕ) → i < n
+    → get_or (consecutive f pos n) i 0 ≡ octet f (pos + i)
+select _ _ zero _ h = absurd (omega)
+select f pos (suc n) zero _ = ap (octet f) (sym (add-zero pos))
+select f pos (suc n) (suc i) bound =
+    select f (pos + 1) n i omega ∙ ap (octet f) omega
+
+pub byte_at : (f : Image) (i : ℕ) → i < f.size
+    → get_or (unpack f) i 0 ≡ octet f i
+byte_at f i h = select f 0 f.size i h ∙ ap (octet f) (zero-add i)
+
+abbrev pub word : List ℕ → ℕ → ℕ
+word raw i = get_or raw i 0 + 256 * (get_or raw (i + 1) 0
+    + 256 * (get_or raw (i + 1 + 1) 0 + 256 * get_or raw (i + 1 + 1 + 1) 0))
+
+pub raw_word : (f : Image) (i : ℕ) → i + 4 ≤ f.size
+    → word (unpack f) i ≡ little f i
+raw_word f i bound =
+    rw (byte_at f i omega, byte_at f (i + 1) omega, byte_at f (i + 1 + 1) omega,
+        byte_at f (i + 1 + 1 + 1) omega)
+
+pub record Loaded (f : Image) (s : Segment) : Type 0 where
+  pub identity : s.file ≡ f
+  pub in_text : s.start ≤ s.entry
+  pub entry_fits : s.entry < s.limit
+  pub aligned : s.entry % 4 ≡ 0
+  pub mapped : s.limit ≤ s.mapped
+  pub in_file : s.mapped ≤ f.size
+
+mod _ (f : Image) where
+  placed : (pc : ℕ) (b : Bool) → fits f (layout f pc) ≡ b
+      → (s : Segment) → only_if b (layout f pc) ≡ some s → Loaded f s
+  placed pc false _ s impossible = absurd (none-ne-some s impossible)
+  placed pc true valid s h =
+      let original : Loaded f (layout f pc) = record {
+        identity = refl; in_text = grind; entry_fits = grind;
+        aligned = grind; mapped = grind; in_file = grind;
+      } in
+      subst (Loaded f) (some-injective (layout f pc) s h) original
+
+  attached : (pc : Option ℕ) (s : Segment) → attach f pc ≡ some s → Loaded f s
+  attached none s h = absurd (none-ne-some s h)
+  attached (some pc) s h = placed pc (fits f (layout f pc)) refl s h
+
+  pub loaded : (s : Segment) → load f ≡ some s → Loaded f s
+  loaded = attached (locate f)
+
+pub record Fetched (s : Segment) (raw : List ℕ) (pc w : ℕ) : Type 0 where
+  pub after_start : s.start ≤ pc
+  pub before_end : pc + 4 ≤ s.limit
+  pub within : pc + 4 ≤ length raw
+  pub aligned : pc % 4 ≡ 0
+  pub literal : w ≡ word raw pc
+
+pub file_fetch : (f : Image) (raw : List ℕ) (s : Segment) (pc w : ℕ)
+    → unpack f ≡ raw → load f ≡ some s → instruction s pc ≡ some w → Fetched s raw pc w
+file_fetch f raw s pc w exact found hit =
+    let info = loaded f s found in
+    let (lo, hi, aligned, value) = fetch_sound s pc w hit in
+    let room : pc + 4 ≤ f.size = omega only (hi, info.mapped, info.in_file) in
+    let size : length raw ≡ f.size =
+      sym (ap (λ bs. length bs) exact) ∙ sized f 0 f.size in
+    record {
+      after_start = lo;
+      before_end = hi;
+      within = omega;
+      aligned = aligned;
+      literal = value ∙ ap (λ g. little g pc) info.identity ∙ sym (raw_word f pc room)
+        ∙ ap (λ bytes. word bytes pc) exact;
+    }

@@ -1,0 +1,5 @@
+#![targets("aarch64-macos")]
+
+fn step(n: u8) -> u8 { n.wrapping_add(48) }
+
+fn main() -> u8 { step(250) }
